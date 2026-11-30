@@ -738,8 +738,15 @@ pub(crate) fn render_info_popup_contents(
     event_sender: &Sender<PopupEvent>,
 ) {
     updates::show_terminal_status(ui, popup_id);
-    render_image_loader_filter(ui, data, popup_id);
-    let (_, update) = render_info_popup_scroll_area(ui, data).inner;
+    let (_, update) = ui
+        .with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            render_image_loader_filter(ui, data, popup_id);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                render_info_popup_scroll_area(ui, data).inner
+            })
+            .inner
+        })
+        .inner;
     if let Some(event) = updates::show(ui.ctx(), popup_id, update) {
         let _ = event_sender.send(event);
         ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
@@ -966,6 +973,46 @@ mod tests {
             }
             assert!(run(Vec::new(), 0).is_none());
         }
+    }
+
+    #[test]
+    fn image_loader_filter_stays_below_the_scrollable_process_tree() {
+        let ctx = egui::Context::default();
+        let mut data = tree_info();
+        let tree = data.process_tree.as_mut().unwrap();
+        tree.image_loader_helper_count = 3;
+        tree.sections[0].rows = vec![tree.sections[0].rows[0].clone(); 30];
+        let (events, _) = std::sync::mpsc::channel();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 160.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_info_popup_contents(ui, &data, egui::ViewportId::ROOT, &events);
+                });
+            },
+        );
+        let text = |needle: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text.contains(needle) => {
+                        Some((text, shape.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (document, scroll_clip) = text("xfce4-terminal (pid 1)");
+        let (checkbox, footer_clip) = text("Show image-loader helpers (3)");
+        let checkbox_rect = checkbox.visual_bounding_rect();
+        assert!(document.galley.size().y > scroll_clip.height());
+        assert!(checkbox_rect.top() >= scroll_clip.bottom());
+        assert!(footer_clip.intersect(screen).contains_rect(checkbox_rect));
     }
 
     #[test]

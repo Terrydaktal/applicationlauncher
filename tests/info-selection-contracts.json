@@ -157,7 +157,7 @@
     },
     {
       "id": "INFO-PROCESS-VISIBILITY-01",
-      "contract": "Recognised Glycin image-loader branches and their dedicated Bubblewrap wrappers are hidden by default, with a per-info-window checkbox to reveal live captured helpers. Generic or mixed sandboxes and window-owner/active/pane/client ancestor paths remain visible. Hidden helpers do not queue metadata probes. A bounded background stat-only check removes proven exits, zombies and PID reuse without recapturing version/package metadata, losing surviving children or resetting unrelated cache/expansion state. Unknown reads and lost workers retain captured entries; late results cannot prune a new capture. The notice distinguishes captured metadata from exit removal, and reopening captures new processes. No helper is killed or disabled.",
+      "contract": "Recognised Glycin image-loader branches and their dedicated Bubblewrap wrappers are hidden by default. A per-info-window checkbox below the scrollable tree reveals live captured helpers. Generic or mixed sandboxes and window-owner/active/pane/client ancestor paths remain visible. Hidden helpers do not queue metadata probes. A bounded background stat-only check removes proven exits, zombies and PID reuse without recapturing version/package metadata, losing surviving children or resetting unrelated cache/expansion state. Unknown reads and lost workers retain captured entries; late results cannot prune a new capture. The notice distinguishes captured metadata from exit removal, and reopening captures new processes. No helper is killed or disabled.",
       "tests": [
         "image_loader_filter_hides_only_recognised_decoder_branches_and_their_wrappers",
         "image_loader_filter_preserves_unrelated_sandboxes_mixed_branches_and_name_lookalikes",
@@ -165,6 +165,7 @@
         "image_loader_wrapper_classification_survives_its_decoder_exiting",
         "hidden_image_loader_branches_do_not_queue_metadata_and_revealing_them_preserves_other_cache_entries",
         "image_loader_filter_toggle_defaults_off_is_per_window_and_reserves_no_empty_row",
+        "image_loader_filter_stays_below_the_scrollable_process_tree",
         "presence_checks_remove_only_proven_exits_zombies_and_reused_pids_without_reading_metadata",
         "presence_checks_keep_unreadable_malformed_and_truncated_processes_as_unknown",
         "exit_removal_promotes_surviving_children_without_changing_identity_or_captured_metadata",
