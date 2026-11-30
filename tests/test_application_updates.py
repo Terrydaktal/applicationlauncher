@@ -546,7 +546,7 @@ class ProgramUpdates(unittest.TestCase):
                           dict(pid=60, start_ticks=0, application="codex"),
                           dict(pid=60, start_ticks=700, application="node"),
                           dict(pid=60, start_ticks=700, application=[])):
-            with self.assertRaisesRegex(worker.Refused, "exact running Fish, Codex, Pi or tmux client"):
+            with self.assertRaisesRegex(worker.Refused, "exact running Fish, Codex, Pi, agy or tmux client"):
                 worker.inspect(dict(process=requested), object())
 
 

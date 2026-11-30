@@ -463,6 +463,7 @@ pub enum InfoProgram {
     Fish,
     Codex,
     Pi,
+    Agy,
     TmuxClient,
 }
 
@@ -472,6 +473,7 @@ impl InfoProgram {
             Self::Fish => "fish",
             Self::Codex => "codex",
             Self::Pi => "pi",
+            Self::Agy => "agy",
             Self::TmuxClient => "tmux",
         }
     }

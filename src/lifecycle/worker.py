@@ -156,6 +156,10 @@ def kind(saved):
     name = Path(saved["executable"].removesuffix(" (deleted)")).name
     if name in {"node", "nodejs"} and saved["arguments"] == ["pi"]:
         return "pi"
+    if name.startswith("agy.") and name.endswith(".old"):
+        stamp = name[4:-4]
+        if stamp.isascii() and stamp.isdecimal():
+            return "agy"
     return "codex" if name in ("codex", "codex-code-mode") else name
 
 
@@ -173,7 +177,7 @@ def foreground(root_pid, pgid):
             current = process(pid)
             if current["tty"] != root["tty"]:
                 continue
-            if current["group"] == pgid and kind(current) in SHELLS | {"codex", "pi", "tmux", "htop", "nvtop"}:
+            if current["group"] == pgid and kind(current) in SHELLS | {"agy", "codex", "pi", "tmux", "htop", "nvtop"}:
                 matches.append(current)
             if kind(current) != "tmux":
                 pending.extend(children(pid))
@@ -705,6 +709,74 @@ def pi_plan(saved, *, require_idle=True):
     return result
 
 
+def agy_uuid(value):
+    try:
+        return str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def agy_session(saved):
+    # The last-conversation cache is workspace-wide. Only this process's
+    # exclusive presence lock identifies the conversation it is using now.
+    base = Path.home() / ".gemini/antigravity-cli"
+    presence, conversations = base / "presence", base / "conversations"
+    for directory in (base.parent, base, presence, conversations):
+        owned_directory(directory)
+    proc = Path(f"/proc/{saved['pid']}")
+    matches = []
+    with os.scandir(proc / "fd") as descriptors:
+        for index, entry in enumerate(descriptors):
+            if index >= 512:
+                raise Refused("Too many agy descriptors to verify the active conversation")
+            try:
+                target = Path(os.readlink(entry.path))
+                if target.parent != presence or target.suffix != ".lock" or not agy_uuid(target.stem):
+                    continue
+                lock = target.lstat()
+                descriptor = entry.stat()
+                if (not stat.S_ISREG(lock.st_mode) or lock.st_uid != os.getuid()
+                        or lock.st_mode & 0o077 or lock.st_nlink != 1
+                        or (lock.st_dev, lock.st_ino) != (descriptor.st_dev, descriptor.st_ino)):
+                    continue
+                if descriptor_holds_write_lock(saved["pid"], entry.name, lock):
+                    matches.append((target.stem, [lock.st_dev, lock.st_ino]))
+            except FileNotFoundError:
+                continue
+    if len(matches) != 1 or not same_process(saved):
+        raise Refused("The exact agy conversation is unavailable or ambiguous; agy --continue is not used")
+    session, lock_identity = matches[0]
+    database = (conversations / f"{session}.db").lstat()
+    if (not stat.S_ISREG(database.st_mode) or database.st_uid != os.getuid()
+            or database.st_mode & 0o022 or database.st_nlink != 1 or database.st_size == 0):
+        raise Refused("The exact agy conversation does not have a verified local save")
+    return dict(session_id=session, lock_identity=lock_identity, database_identity=[database.st_dev, database.st_ino])
+
+
+def agy_plan(saved):
+    args = saved["arguments"][1:]
+    if not (args in ([], ["-c"], ["--continue"])
+            or len(args) == 2 and args[0] == "--conversation" and agy_uuid(args[1])
+            or len(args) == 1 and args[0].startswith("--conversation=") and agy_uuid(args[0].partition("=")[2])):
+        raise Refused("agy was started with arguments that cannot be safely replayed")
+    try:
+        with os.scandir(f"/proc/{saved['pid']}/task") as threads:
+            for index, thread in enumerate(threads):
+                if index >= 512:
+                    raise Refused("Too many agy threads to verify background jobs")
+                try:
+                    if read_limited(Path(thread.path) / "children", 16384).split():
+                        raise Refused("agy has running tool or background processes; finish them before updating")
+                except FileNotFoundError:
+                    continue
+        session = agy_session(saved)
+    except (OSError, ValueError) as error:
+        raise Refused("The exact agy conversation could not be verified; no conversation was guessed") from error
+    executable = latest_binary("agy")
+    return dict(kind="agy", process=saved, cwd=saved["cwd"],
+                argv=[executable, "--conversation", session["session_id"]], installed=file_identity(executable), **session)
+
+
 def program_plan(saved, executable=None):
     name = kind(saved)
     if not os.path.isdir(saved["cwd"]):
@@ -1076,6 +1148,15 @@ def require_requested_process(saved, requested):
         raise Refused("The selected process is no longer this tab or pane's active program; reopen Show Info. No other process will be restarted.")
 
 
+def selected_program_plan(active, requested):
+    require_requested_process(active, requested)
+    if requested is not None and requested["application"] == "agy":
+        if not os.path.isdir(active["cwd"]):
+            raise Refused("The program working directory is unavailable")
+        return agy_plan(active)
+    return program_plan(active)
+
+
 def pane_plan(server, pane_id, requested=None):
     values = rows(run_tmux(server, "display-message", "-p", "-t", pane_id,
                           "#{pane_id}\t#{pane_pid}\t#{pane_dead}"), 3)
@@ -1083,8 +1164,7 @@ def pane_plan(server, pane_id, requested=None):
         raise Refused("The tmux pane is missing or no longer running")
     root = process(int(values[0][1]))
     _, active = foreground(root["pid"], root["foreground"])
-    require_requested_process(active, requested)
-    program = program_plan(active)
+    program = selected_program_plan(active, requested)
     require_dedicated_tree(root, active, program)
     remain = run_tmux(server, "show-options", "-p", "-v", "-t", pane_id, "remain-on-exit").strip()
     return dict(pane_id=pane_id, root=root, program=program, remain_on_exit=remain)
@@ -1212,8 +1292,8 @@ def inspect(payload, system):
     if requested is not None and (not isinstance(requested, dict)
             or type(requested.get("pid")) is not int or requested["pid"] <= 1
             or type(requested.get("start_ticks")) is not int or requested["start_ticks"] <= 0
-            or requested.get("application") not in ("fish", "codex", "pi", "tmux")):
-        raise Refused("Select an exact running Fish, Codex, Pi or tmux client process")
+            or requested.get("application") not in ("fish", "codex", "pi", "agy", "tmux")):
+        raise Refused("Select an exact running Fish, Codex, Pi, agy or tmux client process")
     selected = [window for window in payload["windows"] if window["id"] == payload["window_id"]]
     if len(selected) != 1 or selected[0]["class"].lower() not in {"xfce4-terminal", "org.xfce.terminal"}:
         raise Refused("Select an existing xfce4-terminal window")
@@ -1289,8 +1369,7 @@ def inspect(payload, system):
     elif requested is not None or kind(active) in SHELLS | {"codex", "pi"}:
         def native_restart():
             require_handoff(binding)
-            require_requested_process(active, requested)
-            program = program_plan(active)
+            program = selected_program_plan(active, requested)
             require_dedicated_tree(root, active, program)
             return dict(kind="terminal_program", binding=binding, root=root, program=program)
         add("program", f"Update {kind(active)} in this terminal tab", native_restart)
@@ -1382,7 +1461,7 @@ def fish_command(executable, arguments, shell, receipt=None):
 
 def pane_command(program, receipt=None):
     arguments = program["argv"]
-    if program["kind"] == "codex":
+    if program["kind"] in {"codex", "agy"}:
         argv0 = program["process"]["arguments"][0]
         return fish_command(arguments[0], [argv0, *arguments[1:]], latest_binary("fish"), receipt)
     if program["kind"] == "pi":
@@ -1413,12 +1492,15 @@ def check_program(program, root_pid):
             raise Refused("Pi has not opened the planned exact conversation and installed entry point")
         if "launcher_profile" in program and restored.get("launcher_profile") != program["launcher_profile"]:
             raise Refused("Pi has not opened with the planned Radiance supervisor components")
+    elif program["kind"] == "agy":
+        if agy_session(active)["session_id"] != program["session_id"]:
+            raise Refused("agy has not resumed the planned exact conversation")
     elif program["kind"] == "codex" and active["arguments"][1:] != program["argv"][1:]:
         raise Refused("Codex has not resumed the planned exact conversation")
 
 
 def verify_program(program, root_pid):
-    deadline = time.monotonic() + (120 if program["kind"] == "pi" else 12)
+    deadline = time.monotonic() + {"pi": 120, "agy": 30}.get(program["kind"], 12)
     reason = "No running application was observed"
     while time.monotonic() < deadline:
         try:
@@ -1495,6 +1577,21 @@ def verify_server_programs(plan, replacement, pane_map, directory):
 
 
 def stop_program(program):
+    if program["kind"] == "agy":
+        saved = program["process"]
+        descriptor = os.pidfd_open(saved["pid"])
+        try:
+            if not same_process(saved) or signature(agy_plan(process(saved["pid"]))) != signature(program):
+                raise Refused("The agy process, conversation or installed build changed; no interruption was attempted")
+            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+        finally:
+            os.close(descriptor)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if not same_process(saved):
+                return
+            time.sleep(0.05)
+        raise Refused("agy did not exit after a termination request; no force-kill was attempted")
     if program["kind"] != "pi":
         return stop_codex(program["process"])
     saved, launcher = program["process"], program["launcher"]
@@ -1527,12 +1624,13 @@ def stop_program(program):
 
 def restart_pane(plan):
     server, pane, program = plan["server"], plan["pane_id"], plan["program"]
+    command = pane_command(program)
     previous_remain = run_tmux(server, "show-options", "-p", "-v", "-t", pane, "remain-on-exit").strip()
     try:
         run_tmux(server, "set-option", "-p", "-t", pane, "remain-on-exit", "on")
         stop_program(program)
         # The stopped process may have left a shell; only this pane is replaced.
-        run_tmux(server, "respawn-pane", "-k", "-t", pane, "-c", program["cwd"], *pane_command(program))
+        run_tmux(server, "respawn-pane", "-k", "-t", pane, "-c", program["cwd"], *command)
         pid = int(run_tmux(server, "display-message", "-p", "-t", pane, "#{pane_pid}").strip())
         verify_program(program, pid)
     finally:

@@ -150,6 +150,7 @@ fn program_confirmation_restarts_only_the_verified_program_after_consent() {
         InfoProgram::Fish,
         InfoProgram::Codex,
         InfoProgram::Pi,
+        InfoProgram::Agy,
         InfoProgram::TmuxClient,
     ] {
         for tmux in [false, true] {

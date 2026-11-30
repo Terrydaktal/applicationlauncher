@@ -77,6 +77,16 @@ fn is_pi_update_process(node: &ProcessInfoNode) -> bool {
         })
 }
 
+fn is_agy_image_name(name: &str) -> bool {
+    name == "agy"
+        || name
+            .strip_prefix("agy.")
+            .and_then(|name| name.strip_suffix(".old"))
+            .is_some_and(|stamp| {
+                !stamp.is_empty() && stamp.bytes().all(|byte| byte.is_ascii_digit())
+            })
+}
+
 fn terminal_program_update_eligible(window: &WindowInfo, node: &ProcessInfoNode) -> bool {
     !window.id.is_empty()
         && window.pid.is_some_and(|pid| pid > 1)
@@ -173,6 +183,7 @@ fn process_update_target(
             match path.file_name()?.to_str()?.trim_end_matches(" (deleted)") {
                 "fish" => Some(InfoProgram::Fish),
                 "codex" | "codex-code-mode" => Some(InfoProgram::Codex),
+                name if is_agy_image_name(name) => Some(InfoProgram::Agy),
                 "tmux"
                     if window.tmux_pane.as_ref().is_some_and(|pane| {
                         pane.client_pid == node.identity.pid
@@ -1014,6 +1025,8 @@ impl WindowInfoPopup {
                             name == updated.application.name()
                                 || (updated.application == InfoProgram::Codex
                                     && name == "codex-code-mode")
+                                || (updated.application == InfoProgram::Agy
+                                    && is_agy_image_name(name))
                         })
                 }
         });
@@ -5064,6 +5077,8 @@ mod tests {
             ("fish", InfoProgram::Fish),
             ("codex", InfoProgram::Codex),
             ("codex-code-mode", InfoProgram::Codex),
+            ("agy", InfoProgram::Agy),
+            ("agy.1795827596830400440.old", InfoProgram::Agy),
         ] {
             for suffix in ["", " (deleted)"] {
                 node.executable = Some(format!("/fixture/{name}{suffix}").into());

@@ -244,6 +244,7 @@ fn completed_program_update_refreshes_the_same_info_window_and_rechecks_green_wi
         InfoProgram::Fish,
         InfoProgram::Codex,
         InfoProgram::Pi,
+        InfoProgram::Agy,
         InfoProgram::TmuxClient,
     ] {
         for expanded in [false, true] {
@@ -261,7 +262,10 @@ fn completed_program_update_refreshes_the_same_info_window_and_rechecks_green_wi
                 }
                 node
             };
-            let old = program_node(20);
+            let mut old = program_node(20);
+            if application == InfoProgram::Agy {
+                old.executable = Some("/fixture/agy.1795827596830400440.old (deleted)".into());
+            }
             let other = program_node(30);
             let replacement = program_node(40);
             let previous = [owner.clone(), old.clone(), other.clone()];
