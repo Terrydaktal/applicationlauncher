@@ -101,7 +101,7 @@ def require_idle_codex(program, proc_root=Path("/proc")):
             with os.fdopen(descriptor, "rb") as stream:
                 before = os.fstat(stream.fileno())
                 if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
-                        or before.st_mode & 0o022 or budget <= 0 or len(rollouts) >= 64):
+                        or budget <= 0 or len(rollouts) >= 64):
                     raise ValueError("Unsafe or excessive rollout metadata")
                 identity, parent, idle, used = codex_rollout_idle(stream, before.st_size, budget)
                 after = os.fstat(stream.fileno())

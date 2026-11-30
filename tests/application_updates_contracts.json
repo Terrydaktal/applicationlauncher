@@ -39,7 +39,7 @@
     },
     {
       "id": "AU-CODEX-IDLE-WINDOW",
-      "contract": "Terminal-only Codex updates use process-bound main/related-child rollout turn events instead of child-process presence. Idle sessions with persistent helpers are eligible; active turns are refused even without children. Checks repeat after confirmation/staging and immediately before interruption. Process/file changes, malformed or partial records and missing/ambiguous bounded evidence never become idle guesses. These are read-only worker checks, not GUI polling or forced interruption.",
+      "contract": "Terminal-only Codex updates use process-bound main/related-child rollout turn events from regular files owned by the current user, regardless of their write permission bits. Idle sessions with persistent helpers are eligible. Active turns are refused even without children. Checks repeat after confirmation/staging and immediately before interruption. Process/file changes, malformed or partial records and missing/ambiguous bounded evidence cause refusal. These are read-only worker checks.",
       "owner": "src/lifecycle/window.py",
       "tests": [
         "tests/test_lifecycle_codex_activity.py::CodexActivity",

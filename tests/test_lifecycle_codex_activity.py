@@ -75,12 +75,14 @@ class CodexActivity(unittest.TestCase):
         return job
 
     def test_idle_codex_with_persistent_helpers_can_update_the_terminal(self):
+        self.main.chmod(0o664)
         job = self.capture([201, 202])
         self.assertEqual(job.tabs[0]["program"], self.program)
         self.assertIn(ROOT, job.tabs[0]["argv"][3])
         self.stop_program.assert_not_called()
 
     def test_working_codex_without_any_children_is_blocked(self):
+        self.main.chmod(0o664)
         with self.main.open("a") as stream:
             stream.write(json.dumps(event("task_started")) + "\n")
         with self.assertRaisesRegex(worker.Refused, "working on a turn"):
@@ -140,9 +142,9 @@ class CodexActivity(unittest.TestCase):
                 with self.assertRaisesRegex(worker.Refused, "could not be verified"):
                     self.require_idle()
         self.main.write_bytes(before)
-        self.main.chmod(0o666)
-        with self.assertRaisesRegex(worker.Refused, "could not be verified"):
-            self.require_idle()
+        with patch.object(window.os, "getuid", return_value=os.getuid() + 1):
+            with self.assertRaisesRegex(worker.Refused, "could not be verified"):
+                self.require_idle()
 
     def test_replaced_process_or_changed_activity_is_not_accepted(self):
         self.same_process.side_effect = [True, False]
