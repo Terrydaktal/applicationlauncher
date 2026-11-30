@@ -10,6 +10,8 @@ mod desktop_files;
 #[cfg(test)]
 mod development_tests;
 #[cfg(test)]
+mod pi_version_tests;
+#[cfg(test)]
 mod progressive_tests;
 mod python;
 #[cfg(test)]
@@ -2139,21 +2141,50 @@ fn append_pi_build_rows(
 ) {
     let empty = crate::windows::versions::PiBuildEvidence::default();
     let build = build.unwrap_or(&empty);
+    let valid_hash =
+        |hash: &&str| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
     let compare = |running: Option<&str>, latest: Option<&str>| {
         if build.status == crate::windows::versions::PiBuildStatus::Unknown {
             return None;
         }
-        let valid =
-            |hash: &&str| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
-        let running = running.filter(valid)?;
-        let latest = latest.filter(valid)?;
+        let running = running.filter(valid_hash)?;
+        let latest = latest.filter(valid_hash)?;
         Some(running.eq_ignore_ascii_case(latest))
     };
+    let combine_version = |rows: &mut [InfoPopupRow],
+                           label: &str,
+                           fingerprint: Option<&str>,
+                           current: Option<bool>| {
+        let label = info_metadata_label(role, label);
+        if let Some(row) = rows.iter_mut().find(|row| row.label == label) {
+            row.label = format!("{label} (code fingerprint)");
+            row.value = format!(
+                "{} ({})",
+                row.value,
+                fingerprint.filter(valid_hash).unwrap_or("Unknown")
+            );
+            row.binary_is_current = current;
+        }
+    };
+    combine_version(
+        running_rows,
+        "running version",
+        build.running_sdk.as_deref(),
+        compare(build.running_sdk.as_deref(), build.latest_sdk.as_deref()),
+    );
+    combine_version(
+        installed_rows,
+        "installed version",
+        // An unknown comparison may retain hashes from a different installation
+        // or a stale receipt. Do not pair those with the selected package version.
+        build
+            .latest_sdk
+            .as_deref()
+            .filter(|_| build.status != crate::windows::versions::PiBuildStatus::Unknown),
+        None,
+    );
     let row = |scope, (label, value): (&str, Option<String>)| {
         let binary_is_current = match label {
-            "running code fingerprint" => {
-                compare(build.running_sdk.as_deref(), build.latest_sdk.as_deref())
-            }
             "running extensions fingerprint" => compare(
                 build.running_extensions.as_deref(),
                 build.latest_extensions.as_deref(),
@@ -2171,7 +2202,6 @@ fn append_pi_build_rows(
     };
     running_rows.extend(
         [
-            ("running code fingerprint", build.running_sdk.clone()),
             (
                 "running extensions fingerprint",
                 build.running_extensions.clone(),
@@ -2200,10 +2230,6 @@ fn append_pi_build_rows(
     );
     installed_rows.extend(
         [
-            (
-                "latest installed code fingerprint",
-                build.latest_sdk.clone(),
-            ),
             (
                 "latest extensions fingerprint",
                 build.latest_extensions.clone(),

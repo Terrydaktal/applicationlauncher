@@ -1944,7 +1944,7 @@ mod tests {
             let mut data = window_info();
             let fields = [
                 (
-                    "Running code fingerprint",
+                    "Running version (code fingerprint)",
                     'a',
                     InfoFieldScope::RunningInstance,
                     Some(true),
@@ -1958,7 +1958,7 @@ mod tests {
                     red,
                 ),
                 (
-                    "Latest installed code fingerprint",
+                    "Installed version (code fingerprint)",
                     'c',
                     InfoFieldScope::Installation,
                     None,
@@ -1972,11 +1972,21 @@ mod tests {
                     egui::Color32::WHITE,
                 ),
             ];
+            let value = |label: &str, digit: char| {
+                let hash = digit.to_string().repeat(64);
+                if label == "Running version (code fingerprint)" {
+                    format!("0.84.2 ({hash})")
+                } else if label == "Installed version (code fingerprint)" {
+                    format!("0.85.0 ({hash})")
+                } else {
+                    hash
+                }
+            };
             for (label, digit, scope, status, _) in fields {
                 data.rows.push(InfoPopupRow {
                     label: label.into(),
                     scope,
-                    value: digit.to_string().repeat(64),
+                    value: value(label, digit),
                     searched: false,
                     separator_before: false,
                     binary_is_current: status,
@@ -1987,13 +1997,14 @@ mod tests {
             let (_, editor) = frame(&ctx, &data, Vec::new());
             let layout = &editor.galley.job;
             for (label, digit, scope, _, colour) in fields {
-                let value = format!("{}\n", digit.to_string().repeat(64));
+                let value = format!("{}\n", value(label, digit));
                 let section = layout
                     .sections
                     .iter()
                     .find(|section| layout.text[section.byte_range.clone()] == value)
                     .unwrap();
                 assert_eq!(section.format.color, colour, "{label}");
+                assert!(copy_shown_info(&data).contains(value.trim_end()), "{label}");
                 let section = layout
                     .sections
                     .iter()
@@ -2013,7 +2024,7 @@ mod tests {
         let hash = "6e689278f21a31797320afd5269395c09d75e390";
         let labels = [
             "ELF build ID",
-            "Running code fingerprint",
+            "Running version (code fingerprint)",
             "Running extensions fingerprint",
         ];
         for scale in [1.0, 2.0] {
@@ -2029,7 +2040,11 @@ mod tests {
                         InfoPopupRow {
                             label: (*label).into(),
                             scope: InfoFieldScope::RunningInstance,
-                            value: hash.into(),
+                            value: if *label == "Running version (code fingerprint)" {
+                                format!("0.84.2 ({hash})")
+                            } else {
+                                hash.into()
+                            },
                             searched: false,
                             separator_before: false,
                             binary_is_current: status,
@@ -2044,7 +2059,8 @@ mod tests {
                     .sections
                     .iter()
                     .filter(|section| {
-                        &layout.text[section.byte_range.clone()] == format!("{hash}\n")
+                        let value = &layout.text[section.byte_range.clone()];
+                        value == format!("{hash}\n") || value == format!("0.84.2 ({hash})\n")
                     })
                     .collect();
                 assert_eq!(hash_sections.len(), labels.len());

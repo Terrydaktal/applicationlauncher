@@ -1699,7 +1699,10 @@ mod tests {
                 .value
                 .as_str()
         };
-        assert_eq!(value("Installed version"), "0.84.2");
+        assert_eq!(
+            value("Installed version (code fingerprint)"),
+            "0.84.2 (Unknown)"
+        );
         assert_eq!(value("Package"), "@earendil-works/pi-coding-agent");
         assert!(
             !rows
@@ -1710,7 +1713,33 @@ mod tests {
             value("Installed package manifest"),
             "/installed/pi/package.json"
         );
-        assert!(value("Running version").starts_with("Unknown"));
+        assert!(value("Running version (code fingerprint)").starts_with("Unknown"));
+        assert!(value("Running version (code fingerprint)").ends_with(" (Unknown)"));
+        for (label, scope) in [
+            (
+                "Running version (code fingerprint)",
+                InfoFieldScope::RunningInstance,
+            ),
+            (
+                "Installed version (code fingerprint)",
+                InfoFieldScope::Installation,
+            ),
+        ] {
+            let row = rows.iter().find(|row| row.label == label).unwrap();
+            assert_eq!(row.scope, scope);
+            assert_eq!(
+                row.binary_is_current, None,
+                "A Node image cannot certify Pi's code"
+            );
+            assert!(!row.value.contains("v26.4.0"));
+        }
+        assert!(!rows.iter().any(|row| matches!(
+            row.label.as_str(),
+            "Running version"
+                | "Installed version"
+                | "Running code fingerprint"
+                | "Latest installed code fingerprint"
+        )));
         assert_eq!(
             runtime_value("Executable Version (ELF build ID)"),
             "v26.4.0 (Unavailable)"
@@ -2091,9 +2120,9 @@ mod tests {
             assert_ne!(group.id, id);
             for row in &group.rows {
                 let expected = match row.label.as_str() {
-                    "Running version"
-                    | "Running code fingerprint"
-                    | "Running extensions fingerprint" => InfoFieldScope::RunningInstance,
+                    "Running version (code fingerprint)" | "Running extensions fingerprint" => {
+                        InfoFieldScope::RunningInstance
+                    }
                     "Runtime"
                     | "Running entry point"
                     | "Loaded extension roots"
@@ -2632,12 +2661,17 @@ mod tests {
             rows.into_iter().find(|row| row.label == name).unwrap()
         };
         assert!(!rows.iter().any(|row| row.label == "Build status"));
-        for label in ["Running code fingerprint", "Running extensions fingerprint"] {
-            let fingerprint = row(rows.clone(), label);
-            assert_eq!(fingerprint.value, "Unknown");
-            assert_eq!(fingerprint.binary_is_current, None);
-        }
-        assert!(row(rows, "Running version").value.starts_with("Unknown"));
+        let fingerprint = row(rows.clone(), "Running extensions fingerprint");
+        assert_eq!(fingerprint.value, "Unknown");
+        assert_eq!(fingerprint.binary_is_current, None);
+        let running = row(rows.clone(), "Running version (code fingerprint)");
+        assert!(running.value.starts_with("Unknown"));
+        assert!(running.value.ends_with(" (Unknown)"));
+        assert_eq!(running.binary_is_current, None);
+        assert_eq!(
+            row(rows, "Installed version (code fingerprint)").value,
+            "0.85.0 (Unknown)"
+        );
         for (status, color) in [
             (PiBuildStatus::Current, Some(true)),
             (PiBuildStatus::RestartRequired, Some(false)),
@@ -2681,12 +2715,11 @@ mod tests {
             let labels: Vec<_> = rows.iter().map(|row| row.label.as_str()).collect();
             assert_eq!(labels.iter().collect::<HashSet<_>>().len(), labels.len());
             assert_eq!(
-                &labels[..7],
+                &labels[..6],
                 [
                     "Runtime",
-                    "Running version",
+                    "Running version (code fingerprint)",
                     "Running entry point",
-                    "Running code fingerprint",
                     "Running extensions fingerprint",
                     "Loaded extension roots",
                     "Startup build receipt",
@@ -2694,8 +2727,7 @@ mod tests {
             );
             for installed in [
                 "Package",
-                "Installed version",
-                "Latest installed code fingerprint",
+                "Installed version (code fingerprint)",
                 "Latest extensions fingerprint",
                 "Installed package manifest",
                 "Installed build manifest",
@@ -2703,14 +2735,14 @@ mod tests {
                 "Description",
             ] {
                 assert!(
-                    labels.iter().position(|label| *label == installed).unwrap() >= 7,
+                    labels.iter().position(|label| *label == installed).unwrap() >= 6,
                     "{installed}"
                 );
             }
             for fingerprint in &rows {
                 let expected = if matches!(
                     fingerprint.label.as_str(),
-                    "Running code fingerprint" | "Running extensions fingerprint"
+                    "Running version (code fingerprint)" | "Running extensions fingerprint"
                 ) {
                     color
                 } else {
@@ -2722,8 +2754,21 @@ mod tests {
                     fingerprint.label
                 );
             }
-            assert_eq!(row(rows.clone(), "Running version").value, "0.84.2");
-            assert_eq!(row(rows.clone(), "Installed version").value, "0.85.0");
+            assert_eq!(
+                row(rows.clone(), "Running version (code fingerprint)").value,
+                format!("0.84.2 ({})", "a".repeat(64))
+            );
+            assert_eq!(
+                row(rows.clone(), "Installed version (code fingerprint)").value,
+                format!(
+                    "0.85.0 ({})",
+                    match status {
+                        PiBuildStatus::Current => "a".repeat(64),
+                        PiBuildStatus::Unknown => "Unknown".into(),
+                        _ => "b".repeat(64),
+                    }
+                )
+            );
             assert_eq!(
                 row(rows.clone(), "Running entry point").value,
                 "/old/pi/dist/cli.js"
@@ -2737,19 +2782,14 @@ mod tests {
                 row(rows.clone(), "Installed package manifest").value,
                 "/new/pi/package.json"
             );
-            assert_eq!(
-                row(rows.clone(), "Running code fingerprint").value,
-                "a".repeat(64)
-            );
-            assert_eq!(
-                row(rows.clone(), "Latest installed code fingerprint").value,
-                if status == PiBuildStatus::Current {
-                    "a"
-                } else {
-                    "b"
-                }
-                .repeat(64)
-            );
+            for removed in [
+                "Running version",
+                "Installed version",
+                "Running code fingerprint",
+                "Latest installed code fingerprint",
+            ] {
+                assert!(!rows.iter().any(|row| row.label == removed), "{removed}");
+            }
             assert_eq!(
                 row(rows.clone(), "Latest extensions fingerprint").value,
                 if status == PiBuildStatus::Current {
@@ -2821,7 +2861,7 @@ mod tests {
                 false,
             );
             for (label, same) in [
-                ("Running code fingerprint", same_code),
+                ("Running version (code fingerprint)", same_code),
                 ("Running extensions fingerprint", same_extensions),
             ] {
                 let row = rows.iter().find(|row| row.label == label).unwrap();
@@ -2832,7 +2872,7 @@ mod tests {
                 );
             }
             for label in [
-                "Latest installed code fingerprint",
+                "Installed version (code fingerprint)",
                 "Latest extensions fingerprint",
             ] {
                 assert_eq!(
@@ -2915,10 +2955,45 @@ mod tests {
                         Some(&version),
                         false,
                     );
-                    for label in ["Running code fingerprint", "Running extensions fingerprint"] {
+                    for label in [
+                        "Running version (code fingerprint)",
+                        "Running extensions fingerprint",
+                    ] {
                         let row = rows.iter().find(|row| row.label == label).unwrap();
                         assert_eq!(row.binary_is_current, None, "{label}, {status:?}");
                     }
+                    let running = rows
+                        .iter()
+                        .find(|row| row.label == "Running version (code fingerprint)")
+                        .unwrap();
+                    assert!(
+                        running.value.ends_with(&format!(
+                            " ({})",
+                            if missing_latest {
+                                "a".repeat(64)
+                            } else {
+                                "Unknown".into()
+                            }
+                        )),
+                        "{}",
+                        running.value
+                    );
+                    let installed = rows
+                        .iter()
+                        .find(|row| row.label == "Installed version (code fingerprint)")
+                        .unwrap();
+                    assert_eq!(installed.binary_is_current, None);
+                    assert_eq!(
+                        installed.value,
+                        format!(
+                            "0.85.0 ({})",
+                            if !missing_latest && status != PiBuildStatus::Unknown {
+                                "a".repeat(64)
+                            } else {
+                                "Unknown".into()
+                            }
+                        )
+                    );
                 }
             }
         }

@@ -590,10 +590,14 @@ Coherence's installer writes `coherence-build.json` beside the selected Pi
 package's `package.json`. Pi's running-build extension writes
 `$XDG_RUNTIME_DIR/pi/processes/<PID>-<startticks>.json`, preserving its startup
 identity while updating the latest installed comparison. ApplicationLauncher
-reads both records and colours the running code fingerprint and latest extensions
-fingerprint green when verified current, red when a restart or installation update
-is required, and neutral when unknown. Missing fingerprints remain neutral;
-the comparison reason explains the result without a separate build-status row.
+reads both records. Pi's `Running version (code fingerprint)` and
+`Installed version (code fingerprint)` rows show `version (SHA-256)` rather than
+separate code-fingerprint rows. The running value is green or red according to
+the SDK-code comparison, independently of the separate running-extensions
+fingerprint. Installed values remain neutral; a stale or unverified comparison
+cannot attach an unassociated receipt hash to the selected installed version.
+Missing or unverified fingerprints appear as `Unknown` and remain neutral,
+without adding a separate build-status row.
 A package version or matching Node ELF alone never proves that the running Pi
 has current patches.
 
