@@ -60,10 +60,11 @@ fn auxiliary_window_branding_emits_distinct_stable_ids_and_the_shared_logo() {
         &crate::icon::viewport(egui::ViewportId::ROOT),
         "applicationlauncher",
     );
-    let overlay = egui::ViewportId::from_hash_of("launcher_border_overlay");
-    let expected = expected_child_identity(overlay);
-    assert_branding(&crate::icon::viewport(overlay), &expected);
-    assert!(!identities.contains(&expected));
+    let overlay = crate::icon::border_overlay_viewport();
+    let identity = applicationlauncher::tracker::BORDER_OVERLAY_APP_ID;
+    assert_branding(&overlay, identity);
+    assert!(!identities.contains(identity));
+    assert_eq!(overlay.taskbar, Some(false));
 }
 
 #[test]
@@ -167,7 +168,7 @@ fn all_production_native_window_builders_use_shared_branding_with_existing_viewp
         (
             "border overlay",
             scope(main, "args[1] == \"--draw-border\"", "let terminal_info ="),
-            "icon::viewport(egui::ViewportId::from_hash_of(\"launcher_border_overlay\"))",
+            "icon::border_overlay_viewport()",
         ),
     ];
     for (name, body, expected) in cases {
@@ -176,7 +177,9 @@ fn all_production_native_window_builders_use_shared_branding_with_existing_viewp
             compact.contains(expected),
             "{name} bypassed branded viewport/changed ID"
         );
-        assert_eq!(compact.matches("icon::viewport(").count(), 1, "{name}");
+        let constructors = compact.matches("icon::viewport(").count()
+            + compact.matches("icon::border_overlay_viewport(").count();
+        assert_eq!(constructors, 1, "{name}");
         assert!(
             !compact.contains("ViewportBuilder::default()"),
             "{name} constructs an unbranded native viewport"

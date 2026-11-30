@@ -369,8 +369,7 @@ fn main() -> eframe::Result {
         let local_y = ty - my;
 
         let options = eframe::NativeOptions {
-            viewport: icon::viewport(egui::ViewportId::from_hash_of("launcher_border_overlay"))
-                .with_title("Border Overlay")
+            viewport: icon::border_overlay_viewport()
                 .with_decorations(false)
                 .with_transparent(true)
                 .with_always_on_top()
@@ -380,7 +379,7 @@ fn main() -> eframe::Result {
         };
 
         let _ = eframe::run_native(
-            "Border Overlay",
+            applicationlauncher::tracker::BORDER_OVERLAY_TITLE,
             options,
             Box::new(move |_cc| {
                 Ok(Box::new(BorderOverlay {

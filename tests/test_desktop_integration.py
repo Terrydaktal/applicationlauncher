@@ -36,6 +36,7 @@ class WindowBrandingTests(unittest.TestCase):
         pattern = re.compile(self.rule()["wmclass"])
         for identity in [
             "applicationlauncher",
+            "applicationlauncher-border-overlay",
             "applicationlauncher-info-42-0123456789abcdef",
             "applicationlauncher-info-98765-0000000000000000",
             "applicationlauncher-info-1-ffffffffffffffff",
@@ -45,6 +46,7 @@ class WindowBrandingTests(unittest.TestCase):
         for identity in [
             "applicationlauncherd", "progs", "settings", "myapplicationlauncher",
             "applicationlauncher-other", "applicationlauncher-info-42-too-short",
+            "applicationlauncher-border-overlay-extra",
             "applicationlauncher-info-42-0123456789abcdef-extra",
             "applicationlauncher-info-notpid-0123456789abcdef",
         ]:

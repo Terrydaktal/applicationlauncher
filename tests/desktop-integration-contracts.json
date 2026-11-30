@@ -25,9 +25,15 @@
     {
       "id": "DESKTOP-ICON-03",
       "owner": "src/assets/applicationlauncher.kwinrule",
-      "contract": "The KWin rule changes only desktop identity for the exact main and PID/viewport-specific launcher app-ID family; unrelated applications and native window classes, focus and geometry are unaffected. Existing user rule order is preserved during installation.",
+      "contract": "The KWin rule changes only desktop identity for the exact main, border overlay and PID/viewport-specific launcher app-ID family; unrelated applications and native window classes, focus and geometry are unaffected. Existing user rule order is preserved during installation.",
       "tests": ["tests/test_desktop_integration.py"],
       "manual": "Check the installed rule is appended after existing user rules, its fields match the bundled rule, the desktop entry/icon resolve, and KWin reconfiguration succeeds without restarting applications."
+    },
+    {
+      "id": "DESKTOP-BORDER-01",
+      "owner": "src/icon.rs, src/tracker/service.rs, src/windows/kwin.rs",
+      "contract": "The activation border has its own native identity and never enters the live launcher list, session snapshot or Recently closed. Older launcher border windows are still excluded. Ordinary application windows with the same title are unaffected.",
+      "tests": ["app::window_branding_tests", "border_overlay_is_never_listed_recorded_or_reopenable", "main_launcher_window_is_discoverable_but_own_popups_and_system_surfaces_are_not"]
     }
   ]
 }

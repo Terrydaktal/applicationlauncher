@@ -13,6 +13,15 @@ pub(crate) fn viewport(id: egui::ViewportId) -> egui::ViewportBuilder {
         .with_icon(window_icon())
 }
 
+pub(crate) fn border_overlay_viewport() -> egui::ViewportBuilder {
+    use applicationlauncher::tracker::{BORDER_OVERLAY_APP_ID, BORDER_OVERLAY_TITLE};
+
+    viewport(egui::ViewportId::from_hash_of("launcher_border_overlay"))
+        .with_app_id(BORDER_OVERLAY_APP_ID)
+        .with_title(BORDER_OVERLAY_TITLE)
+        .with_taskbar(false)
+}
+
 pub(crate) fn window_icon() -> Arc<IconData> {
     static ICON: OnceLock<Arc<IconData>> = OnceLock::new();
     ICON.get_or_init(|| {

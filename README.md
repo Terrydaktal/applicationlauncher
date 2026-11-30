@@ -653,7 +653,7 @@ For explicit live verification while Firefox is playing, enable `APPLICATIONLAUN
 - Middle-click on a window entry to launch another instance of the underlying application.
 - Right-click on a window entry to open, clone, show metadata and the process tree, or close the application.
 - Optional close-on-blur behavior.
-- Temporary border overlay support for highlighting a target window.
+- Temporary border overlay highlights the activated window without appearing in the window list or history.
 
 ## Requirements
 

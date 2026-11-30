@@ -38,7 +38,11 @@ pub(crate) fn build_window_info(
     let class_lower = class.to_lowercase();
     let my_pid = std::process::id() as i32;
 
-    if applicationlauncher::tracker::is_compact_chromium_helper_surface(
+    if applicationlauncher::tracker::is_border_overlay_window(
+        &class,
+        desktop_file_name.as_deref(),
+        &title,
+    ) || applicationlauncher::tracker::is_compact_chromium_helper_surface(
         &class,
         desktop_file_name.as_deref(),
         geometry.map_or(0, |(_, _, width, _)| width),
@@ -933,6 +937,19 @@ mod tests {
             ("", LAUNCHER_WINDOW_TITLE, own_pid, false),
             ("editor", "", 0, false),
             ("editor", "Document", 0, true),
+            (
+                "applicationlauncher-info-42-4d0f3294254d593b",
+                "Border Overlay",
+                42,
+                false,
+            ),
+            (
+                applicationlauncher::tracker::BORDER_OVERLAY_APP_ID,
+                "Starting",
+                0,
+                false,
+            ),
+            ("editor", "Border Overlay", 0, true),
         ] {
             let payload: KWinWindowPayload = serde_json::from_value(serde_json::json!({
                 "id": "test", "class": class, "title": title, "pid": pid,

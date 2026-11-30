@@ -1,6 +1,6 @@
 [applicationlauncher-window-branding]
 Description=Application Launcher window branding
-wmclass=^applicationlauncher(?:-info-[0-9]+-[0-9a-f]{16})?$
+wmclass=^applicationlauncher(?:-info-[0-9]+-[0-9a-f]{16}|-border-overlay)?$
 wmclassmatch=3
 wmclasscomplete=false
 desktopfile=applicationlauncher

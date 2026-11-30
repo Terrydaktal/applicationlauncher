@@ -1861,6 +1861,7 @@ fn is_history_worthy(window: &TrackedWindow) -> bool {
         && !window.class.trim().is_empty()
         && !window.skip_taskbar
         && !window.skip_switcher
+        && !is_border_overlay(window)
         && !is_compact_chromium_helper_surface(
             &window.class,
             Some(&window.desktop_file_name),
@@ -1870,6 +1871,14 @@ fn is_history_worthy(window: &TrackedWindow) -> bool {
             class.as_str(),
             "plasmashell" | "org.kde.plasmashell" | "kwin_wayland" | "applicationlauncher"
         )
+}
+
+fn is_border_overlay(window: &TrackedWindow) -> bool {
+    super::is_border_overlay_window(
+        &window.class,
+        Some(&window.desktop_file_name),
+        &window.title,
+    )
 }
 
 fn tracked_window_state_changed(previous: &TrackedWindow, incoming: &TrackedWindow) -> bool {
@@ -2355,7 +2364,11 @@ impl TrackerApi {
             .database
             .lock()
             .unwrap()
-            .history(limit.clamp(1, 10_000) as usize);
+            .history(limit.clamp(1, 10_000) as usize)
+            .map(|mut entries| {
+                entries.retain(|entry| !is_border_overlay(&entry.window));
+                entries
+            });
         serde_json::to_string(&result).unwrap()
     }
 
@@ -2788,11 +2801,12 @@ pub fn run_tracker_daemon() -> Result<(), String> {
         recovery_snapshot_exists,
     );
     let checkpoint_guarded = recovery_pending;
-    let persisted_entries = if same_boot {
+    let mut persisted_entries = if same_boot {
         database.current_window_entries()?
     } else {
         Vec::new()
     };
+    persisted_entries.retain(|(window, _)| !is_border_overlay(window));
     let activation_sequence = persisted_entries
         .iter()
         .map(|(window, _)| window.activation_sequence)
@@ -3371,6 +3385,68 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn border_overlay_is_never_listed_recorded_or_reopenable() {
+        let (runtime, _directory) = optimization_runtime();
+        let feed = super::WindowFeed(runtime.clone());
+        let overlay = TrackedWindow {
+            id: "old-overlay".into(),
+            title: super::super::BORDER_OVERLAY_TITLE.into(),
+            class: "applicationlauncher-info-42-4d0f3294254d593b".into(),
+            ..Default::default()
+        };
+        let new_overlay = TrackedWindow {
+            id: "new-overlay".into(),
+            title: "First frame".into(),
+            class: super::super::BORDER_OVERLAY_APP_ID.into(),
+            ..Default::default()
+        };
+        let early_overlay = TrackedWindow {
+            id: "early-overlay".into(),
+            class: "other-class".into(),
+            desktop_file_name: format!("{}.desktop", super::super::BORDER_OVERLAY_APP_ID),
+            ..new_overlay.clone()
+        };
+        for window in [&overlay, &new_overlay, &early_overlay] {
+            feed.upsert_window(&serde_json::to_string(window).unwrap());
+            assert!(runtime.windows().is_empty());
+            runtime.remove(&window.id);
+        }
+        feed.replace_snapshot(
+            &serde_json::to_string(&[&overlay, &new_overlay, &early_overlay]).unwrap(),
+        );
+        assert!(
+            runtime
+                .window_changes(0, "optimization-test")
+                .windows
+                .is_empty()
+        );
+        assert!(runtime.restorable_windows().is_empty());
+        let old_history_id = {
+            let database = runtime.0.database.lock().unwrap();
+            assert!(database.history(100).unwrap().is_empty());
+            database
+                .add_history_with_restore(&overlay, &RestoreSpec::default(), 1)
+                .unwrap();
+            database.history(100).unwrap()[0].id
+        };
+        let api = super::TrackerApi(runtime);
+        let result: Result<Vec<HistoryEntry>, String> =
+            serde_json::from_str(&api.get_history(100)).unwrap();
+        assert!(result.unwrap().is_empty());
+        let result: Result<RestoreReport, String> =
+            serde_json::from_str(&api.reopen_history(old_history_id)).unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .contains("not a reopenable application window")
+        );
+        assert!(super::is_history_worthy(&TrackedWindow {
+            class: "editor".into(),
+            ..overlay
+        }));
     }
 
     #[test]
