@@ -29,6 +29,7 @@ const KWIN_INTERFACE: &str = "org.kde.KWin";
 const KGLOBALACCEL_SERVICE: &str = "org.kde.kglobalaccel";
 const KGLOBALACCEL_PATH: &str = "/kglobalaccel";
 const KGLOBALACCEL_INTERFACE: &str = "org.kde.KGlobalAccel";
+const KGLOBALACCEL_SET_PRESENT: u32 = 2;
 const TERMINAL_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
 const ATTENTION_RECHECK_DELAY: Duration = Duration::from_secs(5);
 const ATTENTION_RETRY_BASE_MS: u64 = 750;
@@ -65,10 +66,20 @@ fn set_reopen_shortcut_active(active: bool) -> Result<(), String> {
         KGLOBALACCEL_INTERFACE,
     )
     .map_err(|err| err.to_string())?;
-    let method = if active { "doRegister" } else { "setInactive" };
-    proxy
-        .call::<_, _, ()>(method, &(reopen_shortcut_action_id(),))
-        .map_err(|err| err.to_string())
+    let action = reopen_shortcut_action_id();
+    if active {
+        // SetPresent with autoloading reactivates the configured key, even
+        // when the user has reassigned or cleared the default binding.
+        let keys: &[(Vec<i32>,)] = &[];
+        let _: Vec<(Vec<i32>,)> = proxy
+            .call("setShortcutKeys", &(action, keys, KGLOBALACCEL_SET_PRESENT))
+            .map_err(|err| err.to_string())?;
+    } else {
+        proxy
+            .call::<_, _, ()>("setInactive", &(action,))
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -4077,6 +4088,72 @@ mod tests {
                 "applicationlauncher-reopen-latest",
                 "KWin",
                 "Reopen recently closed window",
+            ]
+        );
+    }
+
+    #[test]
+    fn browser_passthrough_reactivates_the_saved_key_without_rebinding_it() {
+        const PRIVATE: &str = "APPLICATIONLAUNCHER_REOPEN_SHORTCUT_TEST_PRIVATE";
+        if std::env::var(PRIVATE).as_deref() != Ok("1") {
+            let child = std::process::Command::new("dbus-run-session")
+                .arg("--")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tracker::service::tests::browser_passthrough_reactivates_the_saved_key_without_rebinding_it",
+                ])
+                .env(PRIVATE, "1")
+                .status()
+                .unwrap();
+            assert!(child.success());
+            return;
+        }
+
+        type Keys = Vec<(Vec<i32>,)>;
+        #[derive(Debug, PartialEq)]
+        enum Call {
+            Inactive(Vec<String>),
+            Activate(Vec<String>, Keys, u32),
+        }
+        struct GlobalAccel(Arc<std::sync::Mutex<Vec<Call>>>);
+        #[zbus::interface(name = "org.kde.KGlobalAccel")]
+        impl GlobalAccel {
+            #[zbus(name = "setShortcutKeys")]
+            fn set_keys(&self, action: Vec<String>, keys: Keys, flags: u32) -> Keys {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(Call::Activate(action, keys, flags));
+                vec![(vec![0x0c00_0052],)]
+            }
+
+            #[zbus(name = "setInactive")]
+            fn set_inactive(&self, action: Vec<String>) {
+                self.0.lock().unwrap().push(Call::Inactive(action));
+            }
+        }
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _fixture = zbus::blocking::connection::Builder::session()
+            .unwrap()
+            .name(super::KGLOBALACCEL_SERVICE)
+            .unwrap()
+            .serve_at(super::KGLOBALACCEL_PATH, GlobalAccel(calls.clone()))
+            .unwrap()
+            .build()
+            .unwrap();
+        super::set_reopen_shortcut_active(false).unwrap();
+        super::set_reopen_shortcut_active(true).unwrap();
+        let action: Vec<_> = reopen_shortcut_action_id()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                Call::Inactive(action.clone()),
+                Call::Activate(action, vec![], 2)
             ]
         );
     }
