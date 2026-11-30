@@ -2074,7 +2074,7 @@ pub(super) fn hosted_metadata_sections(
             format!("Script  {}", node.script_name.as_deref().unwrap_or(name))
         }
     } else {
-        format!("Application: {name}")
+        format!("Application  {name}")
     };
     let app_id = id.with("hosted-application");
     let application_rows = if process_info_section_is_open(ctx, app_id, true) && version.is_some() {
@@ -2106,8 +2106,12 @@ pub(super) fn hosted_metadata_sections(
     } else {
         Vec::new()
     };
-    let field_header = script_field.then(|| InfoMetadataFieldHeader {
-        value_range: "Script  ".len()..header.len(),
+    let field_header = (script_field || !python).then(|| InfoMetadataFieldHeader {
+        value_range: if script_field {
+            "Script  ".len()..header.len()
+        } else {
+            "Application  ".len()..header.len()
+        },
         label_scope: InfoFieldScope::InstanceContext,
         after_row: None,
     });

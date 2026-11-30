@@ -538,11 +538,15 @@ process or runtime executable/version details. Python scripts/modules, Java JARs
 source files, modules and main classes, and identified Electron applications use
 the same layout. Uncertain application identities and versions remain unknown
 rather than borrowing runtime metadata.
-Python files use `Script name: filename.py`, preserving the filename extension,
+Hosted application headings use an aligned `Application  Pi` field, without an
+extra indentation level relative to Python's `Script  filename.py` field. The
+label keeps its context colour and the name keeps its independent code status.
+Python files use `Script  filename.py`, preserving the filename extension,
 instead of repeating a Script name field on the interpreter process. Python
 `-m` launches use `Module name: package.module` without inventing a script path.
-These headings use the same application-specific context colour as script fields,
-not an outdated-build status colour. Script sections show the resolved script
+Their labels use the application-specific context colour; file-script names
+independently reflect the captured/current script-content comparison. Script
+sections show the resolved script
 path and a different original launch target, meaningful symlink chains, and
 source/package metadata when known. Exact source-project versions are labelled
 `Version (on disk)`; installed distributions use `Installed version`. Neither is

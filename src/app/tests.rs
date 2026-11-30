@@ -2106,14 +2106,19 @@ mod tests {
         };
         let groups =
             super::super::popups::hosted_metadata_sections(&ctx, id, &node, Some(&version));
-        assert_eq!(groups[0].header.as_ref(), "Application: Pi");
+        assert_eq!(groups[0].header.as_ref(), "Application  Pi");
         assert_eq!(
             groups.len(),
             1,
             "Only application metadata needs a child section"
         );
         let application = &groups[0];
-        assert_eq!(application.header.as_ref(), "Application: Pi");
+        assert_eq!(application.header.as_ref(), "Application  Pi");
+        let field = application.field_header.as_ref().unwrap();
+        assert_eq!(&application.header[field.value_range.clone()], "Pi");
+        assert_eq!(field.value_range.start, "Application  ".len());
+        assert_eq!(field.label_scope, InfoFieldScope::InstanceContext);
+        assert_eq!(application.header_scope, None);
         assert_eq!(application.id, id.with("hosted-application"));
         assert!(application.children.is_empty());
         for group in &groups {
@@ -2193,7 +2198,7 @@ mod tests {
             &node,
             None,
         );
-        assert_eq!(loading[0].header.as_ref(), "Application: Loading...");
+        assert_eq!(loading[0].header.as_ref(), "Application  Loading...");
         assert!(loading[0].rows.is_empty());
         for sections in [&groups, &other, &loading] {
             assert!(
@@ -2261,7 +2266,10 @@ mod tests {
                         assert_eq!(groups.len(), 1);
                         let application = &groups[0];
                         assert!(application.children.is_empty());
-                        assert_eq!(application.header.as_ref(), "Application: Pi");
+                        assert_eq!(application.header.as_ref(), "Application  Pi");
+                        let field = application.field_header.as_ref().unwrap();
+                        assert_eq!(&application.header[field.value_range.clone()], "Pi");
+                        assert_eq!(field.label_scope, InfoFieldScope::InstanceContext);
                         assert_eq!(
                             application.binary_is_current,
                             if unavailable {
@@ -2548,7 +2556,7 @@ mod tests {
                         Path::new(entry).file_name().unwrap().to_str().unwrap()
                     )
                 } else {
-                    format!("Application: {name}")
+                    format!("Application  {name}")
                 }
             );
             let path_field = if runtime == "Python" {

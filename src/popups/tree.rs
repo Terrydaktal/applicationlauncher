@@ -152,8 +152,18 @@ impl Document {
             self.font.clone(),
             egui::Color32::WHITE,
         ));
-        self.ctx
-            .fonts_mut(|fonts| fonts.layout_job(text.job).size().x)
+        // These monospace labels are concatenated into one layout job. Use
+        // logical advances, not the last glyph's pixel-snapped bounds: subtracting
+        // independently snapped widths can move a field value by a whole pixel.
+        self.ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_job(text.job)
+                .rows
+                .iter()
+                .flat_map(|row| row.glyphs.iter())
+                .map(|glyph| glyph.advance_width)
+                .sum()
+        })
     }
 
     fn value_column(
