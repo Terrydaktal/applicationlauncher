@@ -926,7 +926,11 @@ binary backups. Failed updates report the selected window's actual error,
 not a generic completion message; bulk reports distinguish updated and failed
 windows. These are restart recipes,
 not snapshots of loaded libraries, process memory, unsaved shell state or scrollback.
-Individual Fish/Codex updates deliberately select the latest installed build.
+Individual Fish, Codex, and Pi updates deliberately select the latest installed
+build. Show Info offers a Pi-only update when verified build evidence says a
+restart is needed. It reopens the exact saved conversation through the verified
+Radiance launcher in the same tmux pane or restart-capable terminal tab. It
+does not install or download Pi or update the tmux server or terminal window.
 
 Window updates require Codex to be idle, not child-process-free. The backend
 reads bounded turn-state events from that exact process's open main and related

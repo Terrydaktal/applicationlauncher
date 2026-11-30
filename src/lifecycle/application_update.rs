@@ -60,9 +60,9 @@ impl ProgramUpdateIdentity {
     pub fn validate(&self) -> Result<(), String> {
         if self.pid <= 1
             || self.start_ticks == 0
-            || !matches!(self.application.as_str(), "fish" | "codex" | "tmux")
+            || !matches!(self.application.as_str(), "fish" | "codex" | "pi" | "tmux")
         {
-            return Err("Select an exact running Fish, Codex or tmux client process".into());
+            return Err("Select an exact running Fish, Codex, Pi or tmux client process".into());
         }
         Ok(())
     }
@@ -659,7 +659,7 @@ mod tests {
 
     #[test]
     fn program_identities_require_exact_supported_processes_and_scope_survives_serialization() {
-        for application in ["fish", "codex", "tmux"] {
+        for application in ["fish", "codex", "pi", "tmux"] {
             let process = ProgramUpdateIdentity {
                 pid: 123,
                 start_ticks: 456,
@@ -671,7 +671,7 @@ mod tests {
                 match mutation {
                     0 => invalid.pid = 1,
                     1 => invalid.start_ticks = 0,
-                    _ => invalid.application = "pi".into(),
+                    _ => invalid.application = "node".into(),
                 }
                 assert!(invalid.validate().is_err());
             }

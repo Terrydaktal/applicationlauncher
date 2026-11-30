@@ -243,6 +243,7 @@ fn completed_program_update_refreshes_the_same_info_window_and_rechecks_green_wi
     for application in [
         InfoProgram::Fish,
         InfoProgram::Codex,
+        InfoProgram::Pi,
         InfoProgram::TmuxClient,
     ] {
         for expanded in [false, true] {
@@ -252,9 +253,17 @@ fn completed_program_update_refreshes_the_same_info_window_and_rechecks_green_wi
             let second = popups.open(super::tests::window("other-window")).unwrap();
             popups.cancel_focus_requests();
             let owner = node(10, "xfce4-terminal");
-            let old = node(20, application.name());
-            let other = node(30, application.name());
-            let replacement = node(40, application.name());
+            let program_node = |pid| {
+                let mut node = node(pid, application.name());
+                if application == InfoProgram::Pi {
+                    node.executable = Some("/usr/bin/node".into());
+                    node.raw_argv0 = Some("pi".into());
+                }
+                node
+            };
+            let old = program_node(20);
+            let other = program_node(30);
+            let replacement = program_node(40);
             let previous = [owner.clone(), old.clone(), other.clone()];
             let popup = &mut popups.items[0];
             popup.initial_size = Some([1200.0, 640.0]);

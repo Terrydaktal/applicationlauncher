@@ -130,7 +130,7 @@ fn verified_action(state: &State) -> Result<&ApplicationUpdateAction, &str> {
                 && client.session_id.strip_prefix('$').is_some_and(|digits| {
                     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
                 }) => {}
-        (None, InfoProgram::Fish | InfoProgram::Codex) => {}
+        (None, InfoProgram::Fish | InfoProgram::Codex | InfoProgram::Pi) => {}
         _ => {
             return Err(
                 "The tmux client/server/session identity is incomplete; nothing will be restarted.",
@@ -172,6 +172,10 @@ fn details(ui: &mut egui::Ui, state: &State) {
     });
     ui.label(match state.application {
         InfoProgram::Codex => "Codex resumes this exact conversation, never --last. Running work is interrupted.",
+        InfoProgram::Pi => concat!(
+            "Pi reopens this exact saved conversation through its verified Radiance launcher. ",
+            "Active tools, unrelated jobs or an unverified session block the update."
+        ),
         InfoProgram::Fish => concat!(
             "Only an idle Fish shell can be restarted. A foreground application or background job blocks the update; ",
             "shell-local state is not preserved."

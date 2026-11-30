@@ -462,6 +462,7 @@ pub enum InfoUpdateTarget {
 pub enum InfoProgram {
     Fish,
     Codex,
+    Pi,
     TmuxClient,
 }
 
@@ -470,12 +471,14 @@ impl InfoProgram {
         match self {
             Self::Fish => "fish",
             Self::Codex => "codex",
+            Self::Pi => "pi",
             Self::TmuxClient => "tmux",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Pi => "Pi",
             Self::TmuxClient => "tmux client",
             _ => self.name(),
         }

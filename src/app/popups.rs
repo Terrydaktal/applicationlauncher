@@ -42,6 +42,20 @@ fn process_version_update_target(
     node: &ProcessInfoNode,
     version: Option<&crate::windows::versions::ProcessVersion>,
 ) -> Option<InfoUpdateTarget> {
+    if is_pi_update_process(node)
+        && terminal_program_update_eligible(window, node)
+        && version
+            .and_then(|version| version.application_build.as_ref())
+            .is_some_and(|build| {
+                build.status == crate::windows::versions::PiBuildStatus::RestartRequired
+            })
+    {
+        return Some(InfoUpdateTarget::Program {
+            window: window.id.clone(),
+            process: node.identity,
+            application: InfoProgram::Pi,
+        });
+    }
     process_update_target(
         window,
         node,
@@ -49,6 +63,29 @@ fn process_version_update_target(
         // existing interactive-shell restart action.
         version.and_then(|version| version.process_build_is_current()),
     )
+}
+
+fn is_pi_update_process(node: &ProcessInfoNode) -> bool {
+    node.raw_argv0.as_deref() == Some(Path::new("pi"))
+        && node.command_line.as_deref() == Some("pi")
+        && node.executable.as_ref().is_some_and(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    matches!(name.trim_end_matches(" (deleted)"), "node" | "nodejs")
+                })
+        })
+}
+
+fn terminal_program_update_eligible(window: &WindowInfo, node: &ProcessInfoNode) -> bool {
+    !window.id.is_empty()
+        && window.pid.is_some_and(|pid| pid > 1)
+        && matches!(
+            window.class.to_ascii_lowercase().as_str(),
+            "xfce4-terminal" | "org.xfce.terminal"
+        )
+        && node.identity.pid > 1
+        && node.identity.start_ticks > 0
 }
 
 fn captured_script_filename(version: &crate::windows::versions::ProcessVersion) -> Option<&str> {
@@ -131,16 +168,7 @@ fn process_update_target(
     {
         return Some(InfoUpdateTarget::CopyQ(node.identity));
     }
-    if binary_is_current == Some(false)
-        && !window.id.is_empty()
-        && window.pid.is_some_and(|pid| pid > 1)
-        && matches!(
-            window.class.to_ascii_lowercase().as_str(),
-            "xfce4-terminal" | "org.xfce.terminal"
-        )
-        && node.identity.pid > 1
-        && node.identity.start_ticks > 0
-    {
+    if binary_is_current == Some(false) && terminal_program_update_eligible(window, node) {
         let application = node.executable.as_ref().and_then(|path| {
             match path.file_name()?.to_str()?.trim_end_matches(" (deleted)") {
                 "fish" => Some(InfoProgram::Fish),
@@ -974,17 +1002,20 @@ impl WindowInfoPopup {
                     .cwd
                     .as_ref()
                     .is_none_or(|cwd| node.cwd.as_ref() == Some(cwd))
-                && node
-                    .executable
-                    .as_ref()
-                    .and_then(|path| path.file_name())
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| {
-                        let name = name.trim_end_matches(" (deleted)");
-                        name == updated.application.name()
-                            || (updated.application == InfoProgram::Codex
-                                && name == "codex-code-mode")
-                    })
+                && if updated.application == InfoProgram::Pi {
+                    is_pi_update_process(node)
+                } else {
+                    node.executable
+                        .as_ref()
+                        .and_then(|path| path.file_name())
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            let name = name.trim_end_matches(" (deleted)");
+                            name == updated.application.name()
+                                || (updated.application == InfoProgram::Codex
+                                    && name == "codex-code-mode")
+                        })
+                }
         });
         if let Some(replacement) = replacements.next()
             && replacements.next().is_none()
@@ -3220,7 +3251,7 @@ mod tests {
         }))
     }
 
-    fn desktop_process(pid: i32, name: &str) -> ProcessInfoNode {
+    pub(super) fn desktop_process(pid: i32, name: &str) -> ProcessInfoNode {
         ProcessInfoNode {
             identity: ProcessIdentity {
                 pid,

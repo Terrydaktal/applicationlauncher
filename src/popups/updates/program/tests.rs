@@ -118,6 +118,7 @@ fn program_dialog_controls_remain_visible_and_usable_in_a_small_info_window() {
     for application in [
         InfoProgram::Fish,
         InfoProgram::Codex,
+        InfoProgram::Pi,
         InfoProgram::TmuxClient,
     ] {
         let ctx = egui::Context::default();
@@ -144,10 +145,11 @@ fn program_dialog_controls_remain_visible_and_usable_in_a_small_info_window() {
 }
 
 #[test]
-fn program_confirmation_restarts_only_the_verified_fish_or_codex_after_consent() {
+fn program_confirmation_restarts_only_the_verified_program_after_consent() {
     for application in [
         InfoProgram::Fish,
         InfoProgram::Codex,
+        InfoProgram::Pi,
         InfoProgram::TmuxClient,
     ] {
         for tmux in [false, true] {
@@ -528,6 +530,7 @@ fn successful_program_updates_close_the_modal_and_refresh_their_info_window_once
     for application in [
         InfoProgram::Fish,
         InfoProgram::Codex,
+        InfoProgram::Pi,
         InfoProgram::TmuxClient,
     ] {
         for dismissed in [false, true] {

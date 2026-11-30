@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import termios
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -422,6 +423,54 @@ class PiSessions(unittest.TestCase):
         self.assertEqual(worker.server_restart_scope(plan)["panes"][0]["application"], "pi")
         self.assertEqual({call.args[1] for call in tmux.call_args_list}, set(replies))
 
+    def test_exact_pi_preview_resolves_the_conversation_and_refuses_busy_or_missing_session(self):
+        server = dict(socket="/fixture/tmux.sock")
+        binding = dict(owner_pid=90, child_pid=100, foreground_pgid=200, active=True, restart_supported=True)
+        system = SimpleNamespace(terminals=lambda: [binding])
+        payload = dict(window_id="window", windows=[dict(id="window", pid=90, title="fixture", **{"class": "xfce4-terminal"})],
+                       process=dict(pid=201, start_ticks=42, application="pi"))
+        for tmux in (False, True):
+            with self.subTest(tmux=tmux), ExitStack() as stack:
+                if tmux:
+                    binding.update(child_pid=10, foreground_pgid=10)
+                    client = dict(pid=10, executable="/fixture/tmux")
+                    reply = {"#{pane_id}": "%7\n", "#{pane_id}\t#{pane_pid}\t#{pane_dead}": "%7\t100\t0\n",
+                             "remain-on-exit": "off\n"}
+                    original = worker.foreground
+                    stack.enter_context(patch.object(worker, "foreground", side_effect=lambda pid, pgid:
+                        (client, client) if pid == 10 else original(pid, pgid)))
+                    stack.enter_context(patch.object(worker, "tmux_client", return_value=(server, "$1", "work")))
+                    stack.enter_context(patch.object(worker, "run_tmux", side_effect=lambda server, command, *args: reply[args[-1]]))
+                report = worker.inspect(payload, system)
+                self.assertEqual([action["id"] for action in report["actions"]], ["program"])
+                action = report["actions"][0]
+                self.assertTrue(action["eligible"], action)
+                self.assertEqual(action["program"]["identity"], payload["process"])
+                self.assertEqual(action["program"].get("tmux_pane"), "%7" if tmux else None)
+                plan = report["plans"]["program"]
+                self.assertEqual(plan["program"]["argv"][-2:], ["--session", str(self.session)])
+                self.processes[222] = dict(self.saved, pid=222, parent=201,
+                                           executable="/usr/bin/sleep", arguments=["sleep", "1"])
+                self.children[201] = [222]
+                try:
+                    refused = worker.inspect(payload, system)
+                    self.assertEqual(refused["plans"], {})
+                    self.assertIn("active tool/background jobs", refused["actions"][0]["message"])
+                    with self.assertRaisesRegex(worker.Refused, "changed; refresh the preview"):
+                        worker.execute_locked(plan, system, self.home)
+                finally:
+                    self.children[201] = []
+                    self.processes.pop(222)
+                self.activity["chat_id"] = "0" * 64
+                self.publish()
+                try:
+                    refused = worker.inspect(payload, system)
+                    self.assertEqual(refused["plans"], {})
+                    self.assertIn("no unique session-header match", refused["actions"][0]["message"])
+                finally:
+                    self.activity["chat_id"] = self.chat_id
+                    self.publish()
+
 
 class ProgramUpdates(unittest.TestCase):
     @contextmanager
@@ -495,8 +544,9 @@ class ProgramUpdates(unittest.TestCase):
     def test_process_preview_rejects_invalid_identities_and_unsupported_programs(self):
         for requested in ({}, dict(pid=True, start_ticks=1, application="fish"),
                           dict(pid=60, start_ticks=0, application="codex"),
-                          dict(pid=60, start_ticks=700, application="pi")):
-            with self.assertRaisesRegex(worker.Refused, "exact running Fish, Codex or tmux client"):
+                          dict(pid=60, start_ticks=700, application="node"),
+                          dict(pid=60, start_ticks=700, application=[])):
+            with self.assertRaisesRegex(worker.Refused, "exact running Fish, Codex, Pi or tmux client"):
                 worker.inspect(dict(process=requested), object())
 
 

@@ -1097,8 +1097,8 @@ def inspect(payload, system):
     if requested is not None and (not isinstance(requested, dict)
             or type(requested.get("pid")) is not int or requested["pid"] <= 1
             or type(requested.get("start_ticks")) is not int or requested["start_ticks"] <= 0
-            or requested.get("application") not in {"fish", "codex", "tmux"}):
-        raise Refused("Select an exact running Fish, Codex or tmux client process")
+            or requested.get("application") not in ("fish", "codex", "pi", "tmux")):
+        raise Refused("Select an exact running Fish, Codex, Pi or tmux client process")
     selected = [window for window in payload["windows"] if window["id"] == payload["window_id"]]
     if len(selected) != 1 or selected[0]["class"].lower() not in {"xfce4-terminal", "org.xfce.terminal"}:
         raise Refused("Select an existing xfce4-terminal window")

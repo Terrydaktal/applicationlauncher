@@ -35,6 +35,56 @@ fn row<'a>(rows: &'a [InfoPopupRow], label: &str) -> &'a InfoPopupRow {
 }
 
 #[test]
+fn pi_update_targets_only_the_node_host_with_a_verified_restart_required() {
+    let InfoTarget::Window(mut popup) = super::tests::window("pi-window") else {
+        unreachable!();
+    };
+    popup.window.pid = Some(10);
+    popup.window.class = "xfce4-terminal".into();
+    let mut pi = super::tests::desktop_process(20, "pi");
+    pi.executable = Some("/usr/bin/node (deleted)".into());
+    pi.raw_argv0 = Some("pi".into());
+    pi.command_line = Some("pi".into());
+    let target = |node: &ProcessInfoNode, version: &ProcessVersion| {
+        process_version_update_target(&popup.window, node, Some(version))
+    };
+    for (status, eligible) in [
+        (PiBuildStatus::RestartRequired, true),
+        (PiBuildStatus::Current, false),
+        (PiBuildStatus::InstallationUpdateRequired, false),
+        (PiBuildStatus::Unknown, false),
+    ] {
+        let version = pi_version(Some(build(status, false, true)));
+        assert_eq!(
+            target(&pi, &version),
+            eligible.then(|| InfoUpdateTarget::Program {
+                window: popup.window.id.clone(),
+                process: pi.identity,
+                application: InfoProgram::Pi,
+            })
+        );
+    }
+    let verified = pi_version(Some(build(PiBuildStatus::RestartRequired, true, false)));
+    assert!(target(&pi, &verified).is_some());
+    let mut node_only = pi_version(None);
+    node_only.running_latest_binary = Some(false);
+    assert!(target(&pi, &node_only).is_none());
+    for (exe, argv0, command) in [
+        ("/usr/bin/node", "node", "node other.js"),
+        ("/usr/bin/node", "pi", "pi other.js"),
+        ("/usr/bin/bash", "pi", "pi"),
+    ] {
+        let mut unrelated = pi.clone();
+        unrelated.executable = Some(exe.into());
+        unrelated.raw_argv0 = Some(argv0.into());
+        unrelated.command_line = Some(command.into());
+        assert!(target(&unrelated, &verified).is_none());
+    }
+    popup.window.class = "other-terminal".into();
+    assert!(process_version_update_target(&popup.window, &pi, Some(&verified)).is_none());
+}
+
+#[test]
 fn pi_version_rows_combine_code_fingerprints_without_borrowing_extension_status() {
     for (status, code_matches, extensions_match) in [
         (PiBuildStatus::Current, true, true),
