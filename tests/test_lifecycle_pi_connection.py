@@ -4,6 +4,7 @@ import copy
 import fcntl
 import json
 import os
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -293,6 +294,112 @@ class PiConnections(unittest.TestCase):
             worker.stop_program(plan)
         opened.assert_called_once_with(self.saved["pid"])
         sent.assert_called_once_with(999, worker.signal.SIGTERM)
+
+
+
+
+class PythonPiConnections(unittest.TestCase):
+    session_id = updates.PiSessions.session_id
+    publish = updates.PiSessions.publish
+    fingerprint = updates.PiSessions.fingerprint
+
+    def setUp(self):
+        updates.PiSessions.setUp(self)
+        alias = self.home / "published-launcher"
+        alias.symlink_to(self.script)
+        self.launcher.update(executable="/usr/bin/python3", image=worker.file_identity("/usr/bin/python3"),
+                             arguments=["python3", str(alias), "--reuse-existing", "--session", "last"])
+        self.profile = [self.script, self.script.with_name("pi-radiance-launch-helper"),
+                        self.script.with_name("pi_radiance_connection.py")]
+        for file in self.profile[1:]:
+            file.write_text("fixture; never execute\n")
+        runtime = self.home / "run"
+        self.runtime = runtime
+        runtime.mkdir(mode=0o700)
+        directory = runtime / "qwen-radiance-connection.fixture"
+        directory.mkdir(mode=0o700)
+        self.path = directory / "status.json"
+        self.receipt = dict(schema="coherence.pi.backend-connection.v1", state="ready", local_port=8014,
+                            supervisor_pid=self.launcher["pid"], supervisor_start_ticks=str(self.launcher["start"]))
+        self.publish_receipt()
+        self.environment = b"\0".join([
+            f"QWEN_RADIANCE_CONNECTION_STATE={self.path}".encode(),
+            f"QWEN_PI_BUILD_PROFILE_FILES={json.dumps(list(map(str, self.profile)))}".encode(),
+        ])
+        lease_directory = self.activity_root / "port-locks"
+        lease_directory.mkdir(mode=0o700)
+        self.lease = os.open(lease_directory / "8014.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, self.lease)
+        fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.helper.update(group=self.helper["pid"], tty=0, image=worker.file_identity("/usr/bin/ssh"),
+                           arguments=["ssh", "-N", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                                      "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+                                      "-o", "ExitOnForwardFailure=yes", "-o", "ControlPath=none",
+                                      "-o", "ControlMaster=no", "-o", "ForkAfterAuthentication=no",
+                                      "-L", "127.0.0.1:8014:127.0.0.1:8080", "--", "lewis@ai"])
+        read = worker.read_limited
+        self.enterContext(patch.object(worker, "read_limited", side_effect=lambda path, limit=worker.LIMIT:
+            self.environment if path == f"/proc/{self.saved['pid']}/environ" else read(path, limit)))
+        self.enterContext(patch.dict(worker.os.environ, XDG_RUNTIME_DIR=str(runtime)))
+
+    def publish_receipt(self):
+        self.receipt["updated_at_unix_ms"] = worker.time.time_ns() // 1_000_000
+        self.path.write_text(json.dumps(self.receipt))
+        self.path.chmod(0o600)
+
+    def test_exact_session_and_verified_direct_tunnel_are_planned_without_network(self):
+        with patch.object(worker.subprocess, "run", side_effect=AssertionError("Preview contacted a backend")):
+            plan = worker.pi_plan(self.saved)
+            worker.require_dedicated_tree(self.root, self.saved, plan)
+        self.assertEqual(plan["helpers"], [self.helper])
+        self.assertEqual(plan["argv"][-2:], ["--session", str(self.session)])
+        self.assertEqual(plan["launcher_profile"], [worker.file_identity(path) for path in self.profile])
+        self.assertEqual(plan["connection"]["local_port"], 8014)
+
+    def test_offline_restore_requires_identity_but_not_backend_readiness(self):
+        self.receipt["state"] = "offline"
+        self.publish_receipt()
+        self.children[self.launcher["pid"]] = [self.saved["pid"]]
+        plan = worker.pi_plan(self.saved)
+        self.assertEqual(plan["helpers"], [])
+        self.receipt["state"] = "checking"
+        self.publish_receipt()
+        self.assertEqual(worker.pi_plan(self.saved, require_idle=False)["session_id"], self.session_id)
+        with self.assertRaisesRegex(worker.Refused, "busy or has unrelated jobs"):
+            worker.pi_plan(self.saved)
+
+    def test_unrelated_python_profile_receipt_and_unlocked_lease_are_refused(self):
+        original = self.launcher["arguments"][1]
+        self.launcher["arguments"][1] = str(self.profile[1])
+        with self.assertRaisesRegex(worker.Refused, "not the installed Radiance launcher"):
+            worker.pi_plan(self.saved)
+        self.launcher["arguments"][1] = original
+        original = self.environment
+        self.environment += b"\0QWEN_PI_BUILD_PROFILE_FILES=[]"
+        with self.assertRaisesRegex(worker.Refused, "startup profile does not match"):
+            worker.pi_plan(self.saved)
+        self.environment = original
+        self.receipt["supervisor_start_ticks"] = "stale"
+        self.publish_receipt()
+        with self.assertRaisesRegex(worker.Refused, "does not match its live supervisor"):
+            worker.pi_plan(self.saved)
+        self.receipt["supervisor_start_ticks"] = str(self.launcher["start"])
+        self.publish_receipt()
+        fcntl.flock(self.lease, fcntl.LOCK_UN)
+        with self.assertRaisesRegex(worker.Refused, "does not hold its recorded port lease"):
+            worker.pi_plan(self.saved)
+
+    def test_changed_direct_tunnel_or_launch_profile_prevents_interruption(self):
+        plan = worker.pi_plan(self.saved)
+        self.helper["arguments"][-3] = "127.0.0.1:8014:127.0.0.1:9999"
+        with self.assertRaisesRegex(worker.Refused, "unrelated or busy SSH worker"):
+            worker.pi_plan(self.saved)
+        self.helper["arguments"][-3] = "127.0.0.1:8014:127.0.0.1:8080"
+        self.profile[1].write_text("changed test component; never execute\n")
+        with patch.object(worker.signal, "pidfd_send_signal") as sent, \
+                self.assertRaisesRegex(worker.Refused, "session, installed application or launcher changed"):
+            worker.stop_program(plan)
+        sent.assert_not_called()
 
 
 if __name__ == "__main__":

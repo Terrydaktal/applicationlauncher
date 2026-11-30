@@ -1026,13 +1026,17 @@ confirmation. Codex resumes its exact observed main session ID with supported la
 and permission options. Open child-agent logs are excluded only when their parent
 metadata forms a verified chain back to that main conversation. Conflicting roots,
 unknown lineage, unreadable metadata or unsupported options are refused, never
-replaced with `--last`. Pi's Radiance launcher is supported separately: a sealed
-launcher source, same-user PID/start-bound activity marker and unique matching
-project session header identify its exact session file, including verified history
-migration identities. Restarts replay only supported launcher options, reuse the
+replaced with `--last`. Pi's Radiance launcher is supported separately: a verified
+launcher, same-user PID/start-bound activity marker and unique matching project
+session header identify its exact session file, including verified history
+migration identities. The older Bash launcher is verified by its sealed source;
+the Python launcher requires the installed interpreter and startup profile, its
+private PID/start-bound connection receipt and the live port lock it holds.
+Restarts replay only supported launcher options, reuse the
 backend without installing anything, and never select `--session last`. Only the
-launcher's verified loopback SSH tunnel is treated as an owned helper. Its private
-connection supervisor may retain one Bash wrapper for a backgrounded `ssh()`
+launcher's verified loopback SSH tunnel is treated as an owned helper. The Python
+supervisor owns the tunnel directly and refuses intermediate authentication jobs.
+The older connection supervisor may retain one Bash wrapper for a backgrounded `ssh()`
 function, but only with the worker's same sealed launcher image, arguments,
 process group, terminal and directory, and exactly the expected SSH child. Every
 link is revalidated and included in graceful-exit waiting; arbitrary wrappers,

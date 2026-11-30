@@ -31,6 +31,7 @@ TERMINAL_ENVIRONMENT = COLOUR_ENVIRONMENT | {"TERM", "LANG", "LANGUAGE", "LC_ALL
 RESTART_METHODS = ("PrepareTabRestart", "CommitTabRestart", "CancelTabRestart", "GetTabRestartStatus")
 CODEX_SESSION_ERROR = "The exact Codex session is unavailable or ambiguous; resume --last is not used"
 PI_LAUNCHER = "pi-remote-qwen-radiance"
+PI_STATE_ROOT = ".local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate"
 PI_SESSION_ERROR = "The exact Pi session is unavailable or ambiguous; --session last is not used"
 
 
@@ -343,7 +344,7 @@ def owned_json(path, header=False, private=False):
 
 
 def pi_activity(saved):
-    root = Path.home() / ".local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate"
+    root = Path.home() / PI_STATE_ROOT
     owned_directory(root)
     matches = []
     for index, agent in enumerate(root.iterdir()):
@@ -462,19 +463,37 @@ def pi_launcher_image(launcher):
     return script
 
 
-def pi_connection(saved, launcher, supervisor, executable, remote, port):
-    """Accept only the private supervisor and its idle, sealed tunnel worker."""
-    paths = [os.fsdecode(value.partition(b"=")[2])
-             for value in read_limited(f"/proc/{saved['pid']}/environ", 128 * 1024).split(b"\0")
+def pi_connection_path(environment):
+    paths = [os.fsdecode(value.partition(b"=")[2]) for value in environment
              if value.startswith(b"QWEN_RADIANCE_CONNECTION_STATE=")]
     if len(paths) != 1 or not Path(paths[0]).is_absolute():
         raise Refused("Pi's backend connection state is unavailable or ambiguous")
-    path = Path(paths[0])
+    return Path(paths[0])
+
+
+def pi_connection_receipt(path, supervisor, port):
     directory = path.parent.lstat()
     if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid()
             or stat.S_IMODE(directory.st_mode) != 0o700):
         raise Refused("Unsafe Pi backend connection directory")
     record, _ = owned_json(path, private=True)
+    timestamp = record.get("updated_at_unix_ms")
+    age = time.time_ns() // 1_000_000 - timestamp if type(timestamp) is int else None
+    if (record.get("schema") != "coherence.pi.backend-connection.v1"
+            or record.get("state") not in {"offline", "checking", "ready"}
+            or type(record.get("local_port")) is not int or record["local_port"] != port
+            or type(record.get("supervisor_pid")) is not int or record["supervisor_pid"] != supervisor["pid"]
+            or record.get("supervisor_start_ticks") != str(supervisor["start"])
+            or age is None or not -1000 <= age <= 3000):
+        raise Refused("Pi's backend connection receipt does not match its live supervisor")
+    return record
+
+
+def pi_connection(saved, launcher, supervisor, executable, remote, port):
+    """Accept only the private supervisor and its idle, sealed tunnel worker."""
+    environment = read_limited(f"/proc/{saved['pid']}/environ", 128 * 1024).split(b"\0")
+    path = pi_connection_path(environment)
+    pi_connection_receipt(path, supervisor, port)
     expected = [str(Path(executable).with_name("pi-radiance-connection")),
                 "--state", str(path), "--parent-pid", str(launcher["pid"]),
                 "--launcher", executable, "--remote", remote, "--local-port", str(port)]
@@ -493,15 +512,6 @@ def pi_connection(saved, launcher, supervisor, executable, remote, port):
             or supervisor["parent"] != launcher["pid"]
             or any(supervisor[key] != launcher[key] for key in ("group", "tty", "cwd"))):
         raise Refused("The Pi launcher has an unrelated backend connection helper")
-    timestamp = record.get("updated_at_unix_ms")
-    age = time.time_ns() // 1_000_000 - timestamp if type(timestamp) is int else None
-    if (record.get("schema") != "coherence.pi.backend-connection.v1"
-            or record.get("state") not in {"offline", "checking", "ready"}
-            or type(record.get("local_port")) is not int or record["local_port"] != port
-            or type(record.get("supervisor_pid")) is not int or record["supervisor_pid"] != supervisor["pid"]
-            or record.get("supervisor_start_ticks") != str(supervisor["start"])
-            or age is None or not -1000 <= age <= 3000):
-        raise Refused("Pi's backend connection receipt does not match its live supervisor")
     descendants = []
     worker_pids = children(supervisor["pid"])
     if worker_pids:
@@ -548,10 +558,103 @@ def pi_connection(saved, launcher, supervisor, executable, remote, port):
                 supervisor_start_ticks=str(supervisor["start"]), local_port=port), descendants
 
 
+def descriptor_holds_write_lock(pid, descriptor, metadata):
+    data = read_limited(f"/proc/{pid}/fdinfo/{descriptor}", 4096).decode("ascii")
+    identity = (os.major(metadata.st_dev), os.minor(metadata.st_dev), metadata.st_ino)
+    for line in data.splitlines():
+        fields = line.split()
+        if (len(fields) == 9 and fields[0] == "lock:" and fields[2:6] ==
+                ["FLOCK", "ADVISORY", "WRITE", str(pid)] and fields[7:] == ["0", "EOF"]):
+            major, minor, inode = fields[6].split(":")
+            if (int(major, 16), int(minor, 16), int(inode)) == identity:
+                return True
+    return False
+
+
+def pi_port_lease(launcher, port):
+    directory = Path.home() / PI_STATE_ROOT / "port-locks"
+    owned_directory(directory)
+    path = directory / f"{port}.lock"
+    metadata = path.lstat()
+    identity = (metadata.st_dev, metadata.st_ino)
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_nlink != 1):
+        raise Refused("Pi's Radiance port lease is unsafe")
+    pid = launcher["pid"]
+    with os.scandir(f"/proc/{pid}/fd") as descriptors:
+        for index, descriptor in enumerate(descriptors):
+            if index >= 512:
+                break
+            try:
+                if os.readlink(descriptor.path) != str(path):
+                    continue
+                opened = descriptor.stat()
+                if (opened.st_dev, opened.st_ino) == identity and descriptor_holds_write_lock(pid, descriptor.name, metadata):
+                    return list(identity)
+            except FileNotFoundError:
+                continue
+    raise Refused("Pi's Radiance launcher does not hold its recorded port lease")
+
+
+def pi_python_connection(saved, launcher, executable, remote, port, *, require_idle):
+    arguments = launcher["arguments"]
+    if (launcher["image"] != file_identity("/usr/bin/python3") or len(arguments) < 2
+            or not Path(arguments[1]).is_absolute() or Path(arguments[1]).resolve(strict=True) != Path(executable)):
+        raise Refused("Pi's Python supervisor is not the installed Radiance launcher")
+    environment = read_limited(f"/proc/{saved['pid']}/environ", 128 * 1024).split(b"\0")
+    profile_key = b"QWEN_PI_BUILD_PROFILE_FILES="
+    recorded = [json.loads(value.removeprefix(profile_key)) for value in environment if value.startswith(profile_key)]
+    directory = Path(executable).parent
+    profile = [executable, str(directory / "pi-radiance-launch-helper"), str(directory / "pi_radiance_connection.py")]
+    if recorded != [profile]:
+        raise Refused("Pi's startup profile does not match the installed Radiance supervisor")
+    images = []
+    for file in profile:
+        metadata = Path(file).lstat()
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                or metadata.st_mode & 0o022 or metadata.st_nlink != 1):
+            raise Refused("An installed Radiance supervisor component is unsafe")
+        images.append(file_identity(file))
+    path = pi_connection_path(environment)
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    if path.name != "status.json" or path.parent.parent != runtime or not path.parent.name.startswith("qwen-radiance-connection."):
+        raise Refused("Pi's backend receipt is not in the Radiance runtime directory")
+    owned_directory(runtime)
+    record = pi_connection_receipt(path, launcher, port)
+    lease = pi_port_lease(launcher, port)
+    connection = dict(state_path=str(path), local_port=port, port_lease=lease)
+    helpers = []
+    if require_idle:
+        pids = set(children(launcher["pid"]))
+        siblings = pids - {saved["pid"]}
+        if (saved["pid"] not in pids or record["state"] == "checking" or len(siblings) > 1
+                or (record["state"] == "ready" and not siblings)):
+            raise Refused("Pi's Radiance supervisor is busy or has unrelated jobs; retry when it is idle")
+        for pid in siblings:
+            tunnel = process(pid)
+            options = tunnel["arguments"][1:]
+            detached = tunnel["tty"] == 0
+            expected = ["-N", "-T", *(["-o", "BatchMode=yes"] if detached else []),
+                        "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5",
+                        "-o", "ServerAliveCountMax=2", "-o", "ExitOnForwardFailure=yes",
+                        "-o", "ControlPath=none", "-o", "ControlMaster=no", "-o", "ForkAfterAuthentication=no",
+                        "-L", f"127.0.0.1:{port}:127.0.0.1:8080", "--", remote]
+            if (kind(tunnel) != "ssh" or tunnel["image"] != file_identity("/usr/bin/ssh")
+                    or tunnel["parent"] != launcher["pid"] or tunnel["group"] != pid
+                    or tunnel["tty"] not in {0, launcher["tty"]} or tunnel["cwd"] != launcher["cwd"]
+                    or options != expected or children(pid) or not same_process(tunnel)):
+                raise Refused("Pi's Radiance supervisor has an unrelated or busy SSH worker")
+            helpers.append(tunnel)
+        if set(children(launcher["pid"])) != pids:
+            raise Refused("Pi's Radiance supervisor jobs changed during inspection")
+    return dict(launcher_profile=images, connection=connection), helpers
+
+
 def pi_plan(saved, *, require_idle=True):
     launcher = process(saved["parent"])
     arguments = launcher["arguments"]
-    script = pi_launcher_image(launcher)
+    python_launcher = kind(launcher).startswith("python3")
+    script = None if python_launcher else pi_launcher_image(launcher)
     if any(launcher[key] != saved[key] for key in ("group", "tty", "cwd")):
         raise Refused("Pi requires its verified Radiance launcher; the Node process title alone is not a restart recipe")
     activity = pi_activity(saved)
@@ -565,7 +668,11 @@ def pi_plan(saved, *, require_idle=True):
         raise Refused("The installed Pi launcher is unsafe")
     helpers, connection, descendants = [], None, []
     remote = next((value for option, value in zip(arguments, arguments[1:]) if option == "--remote"), "lewis@ai")
-    for pid in children(launcher["pid"]) if require_idle else []:
+    python_details = {}
+    if python_launcher:
+        python_details, helpers = pi_python_connection(saved, launcher, executable, remote, activity["port"],
+                                                        require_idle=require_idle)
+    for pid in children(launcher["pid"]) if require_idle and not python_launcher else []:
         if pid == saved["pid"]:
             continue
         helper = process(pid)
@@ -588,8 +695,9 @@ def pi_plan(saved, *, require_idle=True):
     entry = str((Path.home() / ".local/bin/pi").resolve(strict=True))
     result = dict(kind="pi", process=saved, launcher=launcher, helpers=helpers, cwd=saved["cwd"],
                   argv=[executable, *pi_options(arguments[2:]), "--session", session["session_file"]],
-                  installed=file_identity(latest_binary("node")), launcher_image=file_identity(script),
-                  installed_launcher=file_identity(executable), entry_point=entry, installed_entry=file_identity(entry), **session)
+                  installed=file_identity(latest_binary("node")), launcher_image=file_identity(script) if script else launcher["image"],
+                  installed_launcher=file_identity(executable), entry_point=entry, installed_entry=file_identity(entry),
+                  **session, **python_details)
     if connection is not None:
         result.update(connection=connection, connection_descendants=descendants)
     if not same_process(saved) or not same_process(launcher):
@@ -1303,6 +1411,8 @@ def check_program(program, root_pid):
         restored = pi_plan(active, require_idle=False)
         if any(restored[key] != program[key] for key in ("argv", "session_id", "session_inode", "entry_point", "installed_entry", "installed_launcher")):
             raise Refused("Pi has not opened the planned exact conversation and installed entry point")
+        if "launcher_profile" in program and restored.get("launcher_profile") != program["launcher_profile"]:
+            raise Refused("Pi has not opened with the planned Radiance supervisor components")
     elif program["kind"] == "codex" and active["arguments"][1:] != program["argv"][1:]:
         raise Refused("Codex has not resumed the planned exact conversation")
 
