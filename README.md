@@ -806,9 +806,9 @@ describe every session (including detached sessions) and every attached client.
 Server properties are merged directly into its main process fields, without a
 second "Tmux server" dropdown or repeated version/outdated rows. Tmux role,
 listener, host, snapshot time, sizing monitor state and session/client counts
-appear together, in that order, directly after **Desktop file**. The distinct
-running and installed SHA256 hashes sit beside their respective ELF build IDs;
-the existing version comparison colours and inline Update link are unchanged.
+appear together, in that order, directly after **Desktop file**. The running
+version and ELF build ID are followed by the running SHA256. The installed build
+is identified by its version and ELF build ID.
 Capture errors remain visible in the same fields, and metadata from a different
 server PID/start-time/listener is not merged.
 The client process shows only the record matching its own PID and process start

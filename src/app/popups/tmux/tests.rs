@@ -204,12 +204,6 @@ fn tmux_instance_context_scopes_preserve_running_and_installed_build_identity() 
         InfoFieldScope::RunningInstance,
         &["Running server binary modified", "SHA256"],
     );
-    assert_scopes(
-        &rows,
-        InfoFieldScope::Installation,
-        &["Latest SHA256 (on disk)"],
-    );
-
     let groups = expanded(&egui::Context::default(), &popup, &server);
     let session = groups
         .iter()
@@ -441,10 +435,6 @@ fn tmux_server_information_does_not_borrow_the_selected_clients_pane_or_session(
     assert_eq!(field(&rows, "Session count"), "2");
     assert_eq!(field(&rows, "Client count"), "2");
     assert_eq!(field(&rows, "SHA256"), "running-server-sha");
-    assert_eq!(
-        field(&rows, "Latest SHA256 (on disk)"),
-        "installed-tmux-sha"
-    );
     assert!(!rows.iter().any(|row| {
         [
             "TTY",
@@ -513,7 +503,6 @@ fn tmux_server_inventory_merges_into_one_version_and_fingerprint_sequence() {
             VERSION_FIELD_LABEL,
             "SHA256",
             LATEST_VERSION_FIELD_LABEL,
-            "Latest SHA256 (on disk)",
             "Latest installed tmux / Build flavor"
         ]
     );
@@ -553,6 +542,7 @@ fn tmux_server_inventory_merges_into_one_version_and_fingerprint_sequence() {
         "Running server / PID",
         "Running server / Socket",
         "Running server / SHA256",
+        "Latest SHA256 (on disk)",
         "Latest installed tmux / SHA256",
     ] {
         assert!(!labels.contains(redundant), "duplicate {redundant}");

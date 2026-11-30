@@ -91,27 +91,21 @@ pub(super) fn merge(
             ),
         ),
     ]);
-    for (key, label, after, scope) in [
-        (
-            "tmux",
-            "SHA256",
-            VERSION_FIELD_LABEL,
-            InfoFieldScope::RunningInstance,
-        ),
-        (
-            "tmux_latest",
-            "Latest SHA256 (on disk)",
-            LATEST_VERSION_FIELD_LABEL,
-            InfoFieldScope::Installation,
-        ),
+    for (key, scope) in [
+        ("tmux", InfoFieldScope::RunningInstance),
+        ("tmux_latest", InfoFieldScope::Installation),
     ] {
         let mut build = inventory.data["servers"][key].clone();
         if build.is_null() {
             continue;
         }
-        let mut fingerprint = row(label, value("sha256", &build["sha256"]));
-        fingerprint.scope = scope;
-        insert_after(versions, after, fingerprint);
+        if scope == InfoFieldScope::RunningInstance {
+            insert_after(
+                versions,
+                VERSION_FIELD_LABEL,
+                scoped_row(scope, "SHA256", value("sha256", &build["sha256"])),
+            );
+        }
         if let Some(object) = build.as_object_mut() {
             // Version/identity/status already belong to the main process metadata.
             for key in [

@@ -35,7 +35,7 @@
     },
     {
       "id": "TMUX-INFO-SERVER-MERGE",
-      "contract": "Server metadata is merged into the main process fields, not a nested Tmux server group; versions and outdated status are not repeated, distinct running/installed SHA256 hashes sit beside their ELF build IDs, existing comparison colours and future fields survive and failures or stale identities cannot supply another server's data",
+      "contract": "Server metadata is merged into the main process fields. The running SHA256 sits beside its ELF build ID. The installed version shows its ELF build ID without a SHA256 row. Existing comparison colours and future fields survive, and failures or stale identities cannot supply another server's data.",
       "tests": ["tmux_server_inventory_merges_into_one_version_and_fingerprint_sequence", "tmux_server_merge_keeps_failures_flat_and_rejects_stale_inventory", "tmux_server_information_does_not_borrow_the_selected_clients_pane_or_session"]
     },
     {
