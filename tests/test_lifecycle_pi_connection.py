@@ -98,6 +98,28 @@ class PiConnections(unittest.TestCase):
         self.publish_connection()
         self.assertEqual(worker.signature(plan), worker.signature(worker.pi_plan(self.saved)))
 
+    def test_context_window_option_preserves_the_exact_session_and_verified_tunnel(self):
+        self.connection(connected=True)
+        self.wrap_tunnel()
+        self.supervisor["arguments"].extend(["--context-window", "327952"])
+        plan = worker.pi_plan(self.saved)
+        self.assertEqual(plan["session_file"], str(self.session))
+        self.assertEqual(plan["connection_descendants"], [self.worker, self.wrapper, self.tunnel])
+        self.supervisor["arguments"][-3] = "8015"
+        with self.assertRaisesRegex(worker.Refused, "unrelated backend connection helper"):
+            worker.pi_plan(self.saved)
+
+    def test_only_one_positive_decimal_context_window_option_is_allowed(self):
+        self.connection()
+        original = self.supervisor["arguments"]
+        for extra in (["--unknown", "327952"], ["--context-window"], ["--context-window", "0"],
+                      ["--context-window", "-1"], ["--context-window", "327.5"],
+                      ["--context-window", "\u0661"], ["--context-window", "1", "--context-window", "2"]):
+            with self.subTest(extra=extra):
+                self.supervisor["arguments"] = [*original, *extra]
+                with self.assertRaisesRegex(worker.Refused, "unrelated backend connection helper"):
+                    worker.pi_plan(self.saved)
+
     def test_receipt_refresh_and_worker_reconnection_do_not_change_the_session_preview(self):
         self.connection(connected=True)
         plan = worker.pi_plan(self.saved)

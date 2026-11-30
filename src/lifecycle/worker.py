@@ -478,11 +478,18 @@ def pi_connection(saved, launcher, supervisor, executable, remote, port):
     expected = [str(Path(executable).with_name("pi-radiance-connection")),
                 "--state", str(path), "--parent-pid", str(launcher["pid"]),
                 "--launcher", executable, "--remote", remote, "--local-port", str(port)]
+    arguments = supervisor["arguments"][1:]
+    extra = arguments[len(expected):]
+    if extra:
+        if (len(extra) != 2 or extra[0] != "--context-window"
+                or not extra[1].isascii() or not extra[1].isdecimal() or not extra[1].lstrip("0")):
+            raise Refused("The Pi launcher has an unrelated backend connection helper")
+        arguments = arguments[:len(expected)]
     helper_file = os.lstat(expected[0])
     if (not stat.S_ISREG(helper_file.st_mode) or helper_file.st_uid != os.getuid()
             or helper_file.st_nlink != 1 or helper_file.st_mode & 0o022 or not helper_file.st_mode & 0o100
             or supervisor["image"] != file_identity("/usr/bin/python3")
-            or supervisor["arguments"][1:] != expected
+            or arguments != expected
             or supervisor["parent"] != launcher["pid"]
             or any(supervisor[key] != launcher[key] for key in ("group", "tty", "cwd"))):
         raise Refused("The Pi launcher has an unrelated backend connection helper")
