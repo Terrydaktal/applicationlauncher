@@ -1,4 +1,4 @@
-# Normative contract. docs/DEBUGGABILITY.md is its operator guide, not a second contract.
+# Normative contract. The diagnostics section of README.md is its operator guide, not a second contract.
 schema_version = 6
 template = false
 profile = "stateful"

@@ -1,637 +1,818 @@
-# applicationlauncher
+<img src="src/assets/applicationlauncher.svg" alt="" width="72">
 
-`applicationlauncher` is a Rust GUI launcher and persistent window-session tracker for KDE Plasma on Wayland. The GUI combines searchable open windows and installed applications. The companion `applicationlauncherd` process records window activation and closure history, maintains crash-recovery, five-minute, hourly and named snapshots, and can restore missing windows without closing unrelated work.
+# Applicationlauncher
 
-## Search
+**Find what is already open, launch what is missing, and recover your workspace when something closes.**
 
-Word queries keep the shared fuzzy matcher's normal token, typo and field-ranking
-rules. ASCII punctuation-only queries such as `~`, `/`, `::` and `++` use literal
-substring matching in both panels, rather than being discarded as empty tokens.
-Only real symbol occurrences match and highlight; the input is not a regular
-expression, wildcard or shell/home expansion. Existing Unicode/visual-title
-projection, pinned-app filtering and optional recent-window ordering still apply.
+Applicationlauncher is a keyboard-friendly window switcher, app launcher and
+workspace recovery tool for **KDE Plasma on Wayland**. It searches your open
+windows and installed apps side by side. A search for a project can take you
+straight to its terminal or tmux pane instead of making you remember which
+terminal window to pick. Its background tracker keeps history even while the
+launcher is closed. Show Info tells you what a window actually runs and can
+restart a supported component without restarting the rest of your workspace.
 
-**Run in Terminal** queues the entered command through Fish's interactive reader
-after startup, using one shell. The command appears at the normal prompt and uses
-Fish's history, pre/post-command hooks, timing and exit-status display, then returns
-to the same shell without another greeting. History follows the user's normal
-Fish settings, so commands containing secrets may be saved. The command handoff
-variable is cleared before execution; no simulated typing or startup delay is used.
+- [Complete feature list](#complete-feature-list)
+- [Install and run](#install-and-run)
+- [Search, window and application actions](#search-window-and-application-actions)
+- [Window history and workspace recovery](#window-history-and-workspace-recovery)
+- [Settings, commands and local data](#settings-commands-and-local-data)
+- [Show Info and build metadata](#show-info-and-build-metadata)
+- [Updates and recovery plans](#updates-and-recovery-plans)
+- [Playback indicators and Firefox integration](#playback-indicators-and-firefox-integration)
+- [Architecture and project layout](#architecture-and-project-layout)
+- [Release builds and diagnostics](#release-builds-and-diagnostics)
+- [Performance and verification](#performance-and-verification)
+- [Build versioning](#build-versioning)
 
-## Window info requests
+## Complete feature list
 
-XFCE Terminal's **Show Info** menu uses
-`applicationlauncher --show-terminal-info PID WINDOW_UUID` to open the existing
-window-information panel. A new process uses its main window for the info panel,
-not the launcher, and exits when it closes; an existing launcher is neither raised
-nor hidden. This works on native Wayland without relying on unsupported window
-hiding. The normal launcher shortcut can open the launcher while retaining the
-information panel as a separate window. Request failures also use an information
-window, never the launcher search window. Resolution happens in a background
-worker against current terminal D-Bus records and KWin windows; it requires the
-exact terminal PID and window UUID and refuses ambiguous or closed targets. An
-older running launcher GUI must be restarted once to acquire this control command.
+| Area | Functionality |
+| --- | --- |
+| Search both panels | Search open windows on the left and installed applications on the right from one field. Match titles, apps, executable and desktop metadata, paths and available terminal context. Fuzzy word matching handles typos; punctuation such as `~`, `/`, `::` and `++` can be searched literally. Highlight the matching text. |
+| Find the right running window | View the open-window count, icons, title, configured path/command context and last activation. Group windows by application or toggle newest activation first. See when a window requests attention and when supported title components are stale. |
+| Navigate and launch | Move between panels and through the app grid with the keyboard. Click or press Enter on a window to raise it. A normal app click opens a matching running window if there is one, otherwise launches the app. Middle-click or use **Open new window** to explicitly launch another. Opening the launcher again raises the existing instance. |
+| Manage windows | Right-click to inspect, activate, open a new window, update a supported XFCE Terminal window, clone, control matched audio, or close that window. A red border briefly identifies the activated window without adding an item to the window list or history. |
+| Organise applications | Switch between an icon grid and list, display or hide KDE system modules and icon labels, see app tooltips, pin and unpin apps, and reorder pins by dragging, menu actions where available, or keyboard. Open installed-app Show Info or reveal the exact desktop entry in Progs. |
+| Terminal shortcuts and context | **Run in Terminal** executes the entered command at a normal interactive Fish prompt. **cd in Terminal** starts in the entered directory. Terminal rows can show the active command, working directory, normalized terminal title and tmux session/pane title even when tmux is not setting the window title. |
+| Clone a window | Reopen supported terminal or file-manager context, or an address visible in a supported browser window title. This launches a new window; it is not an in-memory copy of the old one. |
+| Reopen closed windows | Press `Ctrl+Shift+T` to reopen the latest eligible window, or choose a specific entry in **Recently closed**. Clear the history when you no longer need it. Chrome, Chromium and Firefox keep their own tab-reopen shortcut while focused. |
+| Save and recover a workspace | Name, save, restore or delete sessions, or restore an automatic five-minute or hourly snapshot. Recover from a protected checkpoint after a session interruption; reuse existing windows and place missing ones without closing unrelated work. Reattach to a surviving local tmux session when its saved identity still matches. |
+| Inspect windows and apps | Open independent, selectable **Show Info** windows. Inspect the window owner, ancestors, descendants, active program, scripts and hosted applications. Copy text or formatted HTML, and reveal normally hidden image-loader helpers without stopping them. Compatible XFCE Terminal builds can open this view directly. |
+| Identify what is installed and what is running | Compare running and installed ELF builds, inspect native/runtime and hosted-code metadata separately, see build-input changes and upstream package references, and inspect launch chains, desktop entry overrides and package provenance where supported. Python scripts, retained Bash launchers and Pi have specific evidence views. |
+| Inspect tmux | See the exact client attachment, pane, working directory, foreground process, transport, sockets and sizing. Inspect the server's listener, build, sessions and clients separately, including detached sessions and supported remote client metadata. |
+| Restart at the right scope | Update one or several outdated XFCE Terminal windows, just Fish/Codex/Pi/agy, one tmux client, or an entire tmux server. Restart CopyQ through its user service. Reports identify refused, completed and partial operations, with recovery records for supported restarts. |
+| Find and control playback | See measured playback waveforms on app icons and on windows whose streams are attributable. Change volume and mute for matched streams in a window's menu. The optional Firefox bridge can attribute background-tab audio to the correct Firefox window. |
+| Configure the interface | Resize the launcher; adjust UI scale, icon and text sizes, padding, row and line heights, visibility, and independent scroll sensitivity. Use optional close-on-blur and an icon theme override. An opt-in terminal attention action can send Enter to a matched active tab after five seconds. |
+| Diagnose problems | Compare the exact GUI/daemon build pair, capture runtime evidence without restarting the app, inspect a slow update's stages, replay persisted events and verify symbolization. Observable builds are the default; a separate minimal release removes optional observers at build time. |
 
-Expanded process sections are queued before collapsed ancestor headers, and newly
-expanded sections overtake queued header-only work. Local source-build checks run
-alongside package, installation and desktop metadata collection, with at most one
-extra scoped worker per active process lookup. Both branches finish before the
-existing process, executable and package identity checks publish the result.
-Queues remain bounded, closing or reopening an info window cancels stale replies,
-and no checks are removed or replaced with a guessed clean result. The panel still
-fits its contents once the expanded details arrive; faster collection reduces that
-delay rather than changing the window-sizing policy.
+## Install and run
 
-Show Info hides recognised Glycin image-loader branches and their dedicated
-Bubblewrap wrappers by default. **Show image-loader helpers** reveals them in
-that info window; unrelated sandboxes and the window's owner, active process,
-tmux pane/client and their ancestors remain visible. This never stops helpers.
-Captured processes that exit are removed using a background PID/start-time check
-about once a second, without repeating version, build or package discovery.
-Unreadable processes remain visible as uncertain, and surviving children remain
-in the tree. Reopen Show Info to capture newly started processes.
+The committed build uses two local Cargo dependencies. It is not a turnkey
+public build: without a compatible `program-metadata` checkout it cannot
+compile. See the source layout below before trying Cargo.
 
-Python script details include a closed-by-default **Referenced project modules**
-section, separate from **Declared dependencies**. It lists statically referenced
-local project files using their original filenames and full paths, including
-conditional references and the files that refer to them. The list describes
-current on-disk source, not modules loaded by the running interpreter. Incomplete
-analysis is labelled and explains unresolved references; unavailable inspection is
-distinct from a completed scan finding no local modules. Expanding, selecting,
-copying and collapsing these cached details does not execute Python or rescan the
-filesystem, and the rows do not imply freshness or a running version.
+### Requirements
 
-One native-process lookup reuses the installation reader's desktop discovery for
-package comparison and launch association, rereading the current desktop Exec
-against the pinned image before use. Main-image producer records, banners and
-authorized fixed version probes are collected once when the running and on-disk
-paths and complete artifact identities match; private-library and running-API
-evidence still require independent inspection. Host-local ownership queries avoid unrelated
-sync-repository/GPG initialisation. The shared metadata library can reuse unchanged
-Ninja graph replies across info windows in the same launcher process, but still
-checks every source input on each lookup. The opt-in
-`windows::versions::collection::benchmarks::live_metadata_stage_timings` test
-reports stage durations for an explicitly supplied fixture process PID.
+| To use | You need |
+| --- | --- |
+| Launcher and history | Linux, KDE Plasma on Wayland, a user systemd session and session D-Bus, `kdotool`, `qdbus6`, `kwriteconfig6`, and Python 3 for the launcher wrapper |
+| Build from source | A stable Rust toolchain with Rust 2024 support, Cargo, a C toolchain, `pkg-config`, `libpulse` development files, Git history, and Python 3.11+ for version stamping |
+| Run/CD and terminal cloning | XFCE Terminal and Fish |
+| Terminal and process updates | Python 3 with PyGObject and Gio; some actions also need the supported XFCE Terminal or tmux integration described in [Updates](#updates-and-recovery-plans) |
+| Playback indicators | A PulseAudio-compatible server such as `pipewire-pulse`; `pactl` is used for volume and mute actions |
 
-## Shared program metadata
+Arch package comparisons, Progs integration, and the Firefox audio bridge are
+optional. None is required to use the launcher as a window switcher.
 
-Keep `../program-metadata` alongside this checkout, just like `../fuzzy-rank`.
-Progs and Application Launcher link that headless Rust library directly; the
-Progs GUI does not need to run. It owns inventory/provenance classifications,
-exact installation and launch-file resolution, pinned ELF versions/build IDs,
-installed Node/Python/JAR/Electron metadata, package availability, Pi startup
-receipt validation and recorded-input build checks. Launcher modules under
-`src/windows/versions/` retain process-identity guards, background scheduling
-and presentation adapters, not independent discovery algorithms.
+### Prepare the source workspace
 
-Installed versions are not running-loaded versions. Show Info captures a process
-snapshot when opened and reuses metadata while its observed executable path and
-identity stay unchanged; reopen it to inspect later updates. An inaccessible
-running executable retains its actual permission error. An exact absolute raw
-argv[0] can supply a separately labelled, passively validated on-disk candidate,
-never a running version or build ID. Inferred candidates and package results
-remain cached for the captured process rather than refreshing on a timer;
-rendering does not read their files. Unsupported or
-ambiguous evidence includes a reason rather than a guessed version. Source/user programs are never executed
-just because their name matches an allowlist. Native version execution requires
-the shared backend's fresh trusted-system checks or an explicit exact-path local
-grant in `$XDG_CONFIG_HOME/program-metadata/version-probes.toml` (default
-`~/.config/program-metadata/version-probes.toml`). Granted local probes are a
-targeted fallback after passive evidence, not inventory scans or inferred argv0
-queries. Fish uses `--no-config --version` against separately pinned running and
-installed images, including authorized retained/deleted images. No open shell
-is restarted. Removing a grant applies to the next worker query; reopen Show Info
-to refresh its existing snapshot. See
-[`program-metadata/README.md`](../program-metadata/README.md) for supported
-evidence, safety limits and the separate shared-crate test commands.
-
-The GUI and daemon publish their own version and GUI/service role in immutable
-ELF product records, read passively from separately pinned running/on-disk images.
-Older binaries without that record remain explanatory Unknown when no other
-verified version evidence exists. An unresolved deployment wrapper cannot hide a
-known native image or prove that it is the current published installation.
-
-For package-installed native processes, build colouring can be verified from
-fresh exact package/file evidence without a PATH alias or desktop launcher.
-Each subprocess still compares its own pinned running and disk images; it does
-not inherit the parent's build status. The window owner's desktop entry may be
-passed as an unverified candidate, but only a worker-verified current desktop
-record and static launch chain matching that child's exact image can associate
-its name/comment/icon. Runtime binaries alone never identify interpreted app
-payloads. Window titles, geometry and activation history remain owner-only.
-Verified package-managed native installations do not search for local build
-metadata. Uncompiled changes is omitted for Pacman/AUR-managed installations,
-interpreted entries and confirmed not-applicable results. Detailed reasons remain
-in the backend, while unknown local source-build results stay visible and distinct.
-Build system is also omitted for package-managed installations and when no
-configured build steps are known. Source checkouts retain their build-system
-field, including Unknown/Loading states; independently detected non-package
-build setups remain visible. Hosted scripts never borrow their runtime's build
-system, and language/version fields are unchanged.
-
-Renamed native `uv-bin` installations use the shared passive uv version decoder;
-neither uv nor uvx is launched to read this metadata. Recognising the product does
-not turn an unmanaged uv executable into a uv-managed Python runtime or package.
-Python source helpers can display their own docstring description and proven CLI
-entry-point role, and retain local development project attribution even without
-Git. The project root is used internally, not shown as a Source directory field.
-A nearby pyproject's
-version is not a helper version without an exact supported entry-point binding,
-and no running version or source-since-start claim is invented from current files.
-
-Codex's code-mode host uses the shared passive native constructor decoder, so a
-retained deleted image keeps its own compiled helper version rather than the
-parent CLI's release or today's Cargo manifest version. Exact native Cargo target
-metadata can associate a separately named helper with an indexed source checkout;
-the main command's description and GUI capabilities are not copied to it.
-
-SSH's native version comes from its exact portable OpenSSH release evidence or
-the trusted fixed client `-V` recipe, independently of the owning package release
-and OpenSSL library version. Executable capabilities use exact command/service/
-desktop targets rather than the entire package's roles. SSH can retain SERVICE
-when a real local unit launches it, without inheriting ssh-keygen's JOB role or
-claiming that the inspected tunnel process belongs to that unit.
-
-Shared discovery is not limited to per-application version recipes. Supported
-same-product ELF version accessors and loader-bound product libraries can supply
-compiled release evidence without launching the application. Mutable-pointer
-defaults are visibly labelled `(compiled release initializer)`, not claimed as
-observed runtime values. Current XDG launch routes also correct GUI roles for
-source builds whose desktop files remain owned by a distro package. Upstream
-package comparisons use that exact association without changing FRK/CLO ownership
-or authorizing inferred AUR requests. Large Ninja graphs are inspected in bounded
-batches under child-only filesystem-write denial, rather than failing at 512
-targets. A deleted, inaccessible loaded library remains an explicit unknown;
-the replacement's version is shown only as the separate on-disk version.
-
-Desktop metadata can also belong to a retained running image rather than the
-newer published build. Show Info validates that exact pinned-image association
-and reads the current desktop fields without changing the independently resolved
-installation or claiming the old image is current. Missing installed icons stay
-missing; unrelated source-tree images are not guessed as application icons.
-
-The existing **Desktop file** value appends other current launchers targeting the
-same exact application file, plus same-ID copies hidden by XDG precedence. Paths
-include bracketed desktop IDs, effective/overridden state and target-match notes;
-different launch options remain distinct. The primary path stays first, and its
-Name, Comment and Icon are not replaced or merged. Ambiguous matches are listed
-without inventing a primary association or a historical launch route. A bounded,
-passive shared-reader search runs in detailed metadata workers and is cached with
-the Info snapshot, never while painting, copying or checking collapsed headers.
-Search failures remain bracketed explanations within the same field.
-
-The shared Qt 6/KDE reader follows supported compiled QStringLiteral arguments to
-loader-validated Qt metadata calls. It recovers complete fork suffixes without
-launching GUI applications or reading today's source version into an older image.
-These values retain the `(compiled Qt application version)` qualifier; unsupported
-code layouts or ambiguous identities remain explanatory unavailable results.
-
-Shared native version support includes the audited GNU coreutils `--version`
-recipes, so tools such as `cat` report their exact executable product banner
-separately from the owning package release. Passive inventories still never
-execute these probes. Ninja freshness distinguishes a revalidated observation of
-no newer recorded inputs from an unverified full build result. The confirmed
-observation and checked-input counts are green. The main row uses a compact
-summary such as `Yes · 25 inputs checked · 3 newer · 2 missing · added: unknown`;
-newer and missing recorded inputs are counted separately, without verbose
-backend reasons or example paths. Newly added, unrecorded inputs remain unknown.
-Only uncertainty suffixes (`added: unknown`, `full build status unknown` or
-`scan incomplete`) are yellow; known No/Yes observations and their counts stay
-green/red. This includes an always-run generator that can change a version
-header without a source edit. Incomplete scans cannot become successful no-newer
-observations; invalidated inspection stays Unknown without false zero counts.
-No project build code runs.
-
-Pacman and positively identified AUR lookups use one shared backend. Pacman reads
-its existing sync snapshot; AUR may request the current version of one package.
-Concurrent identical requests share unfinished work, with no retained AUR result
-cache or new disk cache. Reopening Info can therefore perform a new online check;
-the loading text describes a version lookup, not a database refresh.
-
-The launcher wrapper and build fingerprint include the shared library's inputs,
-so backend changes are picked up on rebuild. No new daemon is introduced.
-
-Self-updated executables may remain running after their old image is renamed or
-deleted. The shared resolver can recover the current installation from the
-identity-checked process launch name and the same publishing directory, without
-depending on an updater's backup filename format. Such a launch chain is labelled
-inferred: its installed version/build ID never replaces the pinned running image's
-evidence. Ambiguous or uncorroborated matches remain unresolved.
-
-Python runtime metadata is separate from the script's metadata. Validated uv
-interpreters are identified as `UVR`; their prebuilt-runtime compilation status
-is not applicable. A validated `.venv` route is retained in the current launch
-chain without claiming it records the historical launch. Local scripts can show
-their known source checkout and DEV/FRK/CLO provenance without borrowing another
-tool's version or capabilities. Source changes since start remain unknown unless
-the application published a startup source snapshot. A missing GNU build ID is
-reported as not embedded, independently of whether the version was found.
-
-CopyQ's local-build version is read from its pinned Qt ELF constant without
-starting another CopyQ instance. Mousepad's version is read from its private
-library: running inspection binds the actual mapped library, while installed
-inspection follows supported loader metadata. The main executable's build ID
-remains separate, and a changed or unproven library cannot be hidden by equality
-of the main build IDs. Component-aware worker queries bypass the main-only inner
-version cache; opening a new Info snapshot inspects current installation state.
-
-## Project Structure
+The committed Cargo manifest uses sibling checkouts:
 
 ```text
-.
-├── src/
-│   ├── bin/applicationlauncherd.rs
-│   ├── tracker/
-│   │   └── terminal_upgrade.rs
-│   ├── windows/
-│   ├── app/
-│   │   ├── commands.rs
-│   │   ├── feed.rs
-│   │   ├── helpers.rs
-│   │   ├── popups.rs
-│   │   ├── settings.rs
-│   │   ├── terminal_maintenance.rs
-│   │   ├── view.rs
-│   │   └── mod.rs
-│   ├── launch/
-│   ├── diagnostics.rs
-│   ├── diagnostic_capture.rs
-│   ├── observability.rs
-│   ├── replay.rs
-│   ├── audio.rs
-│   ├── audio/
-│   │   ├── analysis.rs
-│   │   ├── firefox.rs
-│   │   ├── monitor.rs
-│   │   └── monitor_integration_tests.rs
-│   ├── models.rs
-│   ├── ranking_model.rs
-│   ├── search.rs
-│   └── main.rs
-├── kwin/applicationlauncher-window-feed/
-├── firefox/audio-bridge.js
-├── scripts/
-│   ├── applicationlauncher
-│   ├── install-firefox-audio-bridge.py
-│   └── build-debuggable-release
-├── docs/DEBUGGABILITY.md
-├── Cargo.toml
-├── Cargo.lock
-└── README.md
+workspace/
+  applicationlauncher/
+  fuzzy-rank/
+  program-metadata/
 ```
 
-- `src/main.rs`: GUI CLI parsing, single-instance startup, and native window creation.
-- `src/app/`: Launcher state, feeds, commands, search-row rendering, settings, popups, and the `eframe` update loop.
-- `src/app/terminal_maintenance.rs`: Separate terminal-restart confirmation/progress popup. Uses background D-Bus requests and never closes or launches terminals itself.
-- `src/tracker/terminal_upgrade.rs`: Confirmed single/bulk terminal updates. Uses native cooperation when available and daemon-owned replacement for older windows without updater APIs.
-- `src/launch/`: Desktop-entry parsing and application/window launch actions.
-- `src/audio.rs`: Stream-to-app/window attribution, volume controls and measured icon-ring rendering.
-- `src/audio/monitor.rs`: Named background worker using native PulseAudio per-playback-stream monitors. Publishes a single replaceable latest-result slot; never records a microphone or the mixed desktop output.
-- `src/audio/analysis.rs`: Fixed-memory stereo PCM analysis producing eight frequency-band levels and a peak level, with no saved audio.
-- `src/audio/firefox.rs`: Bounded off-GUI reader and exact window attribution for the optional Firefox bridge; rejects stale, incomplete, insecure or ambiguous snapshots.
-- `firefox/audio-bridge.js`: Privileged AutoConfig observer for Firefox tab playback, mute, title and window lifecycle events. Publishes only current window titles and audible tab titles to a private runtime snapshot, not URLs or page content.
-- `scripts/install-firefox-audio-bridge.py`: Installs that bridge into a Firefox installation, preserving existing AutoConfig with an idempotent marked loader and one backup. Takes the repository JavaScript as input; writes the loader, bridge and preference file under `--firefox-dir` (default `/usr/lib/firefox`). Does not edit profiles or restart Firefox.
-- `src/audio/monitor_integration_tests.rs`: Opt-in isolated null-sink tests for stream isolation, silence, pause/resume, mute, device moves and server loss, plus an explicit read-only live compatibility probe.
-- `src/diagnostics.rs`: GUI single-instance control and foreground activation.
-- `src/observability.rs`: Shared bounded events, counters, workers, panic handling, and independent diagnostic endpoints.
-- `src/diagnostic_capture.rs`: Activated GUI/daemon evidence collector, checksums, privacy filtering, and debug doctor.
-- `src/replay.rs`: Versioned boundary-event schema, persistent ring decoding, deterministic replay, and opt-in fault plans.
-- `src/search.rs`: Fuzzy ranking, transient-title normalization, sorting, and highlighting.
-- `src/ranking_model.rs`: Version-checked loading of an optional caller-owned field reranker.
-- `src/models.rs`: Shared window, application, feed, and audio data types.
-- `src/tracker/`: Daemon client, private SQLite persistence, restore policy, service installation, and D-Bus service.
-- `src/tracker/tmux.rs`: Bounded tmux client and active-pane discovery, exact-session reattachment, and named-session recreation. It saves the pane directory and a restricted program kind, not pane contents or arbitrary commands.
-- `src/popups/updates.rs` and `src/app/terminal_maintenance.rs`: Show Info's terminal-update scope chooser, direct single-window updates and reviewed bulk updates.
-- `src/lifecycle/mod.rs`: Headless lifecycle D-Bus API, independently managed worker launch, durable reports and cross-process restart/restore locking. Runs inside `applicationlauncherd`, not a separate permanent daemon.
-- `src/lifecycle/application_update.rs` and `worker.py`: Shared application adapters and guarded program/tmux restart plans. Codex conversation detection and restart policy have one implementation for individual-program and whole-terminal updates.
-- `src/lifecycle/window.py` and `runner.py`: Terminal-update orchestration and supervised job entry. Coordinate native terminal mechanics, pin running executables without copying or hashing them, retain private recovery metadata, gracefully stop non-tmux applications and verify replacements before authorizing the original window to close. Python 3 and system PyGObject/Gio are required only for these operations.
-- `src/lifecycle/external.py` and `placement.js`: Daemon-owned compatibility replacement, compositor capture/placement/close, optional read-only tab discovery, bounded `/proc` mapping and PID-bound application startup gates. No updater API is required in the original terminal.
-- `src/bin/applicationlauncherd.rs`: Persistent background tracker entry point.
-- `src/freshness.rs`: Passive, cached native-process build comparison served by the daemon. Consumers identify a process and render the status themselves; this service never rewrites titles, launches programs or requests updates.
-- `src/windows/`: KWin snapshot consumption, process metadata, terminal integration, and icon resolution.
-- `src/windows/process_tree.rs`: On-demand background process-tree snapshots for Show Info, with real ancestry, application descendants, sibling helpers and detached tmux pane branches.
-- `src/windows/tmux_info.rs`: One-shot background `tmux-mosh` JSON collection with server/socket and PID/start-time guards, shared in-flight requests and bounded read-only subprocesses.
-- `src/app/popups/tmux.rs`: Server/session/attached-client groups and merged selected-client fields in Show Info; `tmux/client.rs` normalizes socket aliases and omits frontend details already represented in the process tree.
-- `src/windows/terminal/tmux.rs`: Background per-client active-pane monitoring and latest-state window metadata overlays, independent of tmux's desktop-title forwarding setting.
-- `src/windows/versions.rs`: On-demand, bounded running/on-disk executable version and build-ID probes for Show Info. `versions/freshness.rs` checks local build status without compiling.
-- `src/windows/versions/application.rs`: Read-only application-tile inspection. Separates desktop launch wrappers from installed application binaries, with bounded launch-chain resolution and no script execution.
-- `src/windows/versions/lookup.rs`: Independent binary-version and package-version workers per information window for expanded process sections, with bounded/deduplicated requests, PID/executable identity guards and cancellation of stale popup work.
-- `src/windows/versions/collection.rs`: Overlaps independent source-build and installation checks on a scoped worker, joining them before publication and preserving explanatory unknown results if the worker fails.
-- `src/windows/versions/node.rs`: Read-only installed Node application/package discovery, including symlinked CLI commands whose process title hides the script path; application metadata stays separate from Node runtime versions and ELF identities.
-- `src/windows/versions/script.rs`: Bounded, read-only Python and Java launch-target identification from process arguments. Resolves explicit script/JAR paths and labels modules/classes without importing or executing application code or guessing their files.
-- `src/windows/versions/pi.rs`: Bounded reader for Coherence Pi's installed build manifest and per-process startup receipt. Validates PID/start time, ownership, file safety, freshness and SDK/extension/patch identities without running Node or reading conversation contents.
-- `src/windows/versions/installation.rs`: Bounded, cached, read-only lookup of Progs' saved installation classifications for Show Info, including local fork launch wrappers.
-- `src/windows/versions/available.rs`: Shared read-only Pacman sync-snapshot and exact AUR RPC version queries, with bounded in-flight request coalescing and no completed-response cache.
-- `src/popups/foreground.rs`: On-demand Wayland launcher/info-window reactivation, matching the launcher PID and exact native viewport identity before unminimizing, activating and raising it through one shared latest-request-wins queue.
-- `kwin/applicationlauncher-window-feed/`: Transactional KWin script that sends compositor window events to the daemon.
-- `scripts/applicationlauncher`: Fast launch wrapper that activates compatible release binaries, repairs incompatible binary pairs in the background, and reports newer source without compiling it.
-- `scripts/lib/release-compatibility.sh`: Cached binary-build checks and bounded paired rebuilds for the wrapper.
-- `scripts/build-debuggable-release`: Produces build-ID-indexed exact binaries, split symbols, hashes, and `build-info.json`.
-- `docs/DEBUGGABILITY.md`: Runtime modes, budgets, capture guarantees, privacy rules, and progress invariants.
-- `Cargo.toml`: Package metadata and Rust dependencies.
-- `Cargo.lock`: Locked dependency graph for reproducible builds.
-- `README.md`: Project documentation for the current GUI application.
+From `workspace/`, clone the repositories available on GitHub:
 
-## What It Does
+```sh
+git clone https://github.com/Terrydaktal/applicationlauncher.git
+git clone https://github.com/Terrydaktal/fuzzy-rank.git
+```
 
-- Shows open windows in the main panel and installed applications in a conjoined side panel.
-- Filters windows and applications from the same search field.
-- Activates existing windows or launches new applications without closing the launcher.
-- Supports icon-grid mode for the application panel, including configurable icon size, tile size, label visibility, and label font size.
-- Keeps normal applications ahead of system settings modules on the default page when system modules are shown.
-- Provides context actions on windows, including closing the window and opening Show Info with metadata and a process tree.
-- Application context menus include **Show in Progs**, opening the program manager filtered by the exact desktop entry. A unique matching program is selected automatically; shared application/wrapper entries remain available to choose without guessing by name.
-- Opens independent Show Info windows for different window entries and application tiles, keeping each window's selection, geometry, dropdowns and background lookups separate. Selecting Show Info again for the same target brings its existing information window to the foreground. Closing one leaves the others intact; at most 32 information windows can be open at once.
-  On Wayland, reselecting an open target uses KWin activation because the native backend's ordinary Focus command is a no-op. Each info viewport has a stable, process-specific application ID; lookup requires both the exact ID and PID and rejects missing, ambiguous or malformed matches. A single background worker keeps only the latest pending target, with two-second command timeouts and no lock held during compositor I/O. It never recreates the info window, moves or resizes it, or focuses a different application when lookup fails. No focus worker runs on redraws, scrolling or metadata updates, and the worker exits when idle.
-- Re-focuses the existing launcher instance instead of opening a second one.
-  The open shortcut clears older pending Show Info focus and raises only the main launcher, after any in-flight information-window activation. Information windows stay open without being restored or focused by the shortcut. Matching uses the owning PID and stable native application ID, never a title substring; terminals and information windows mentioning Applicationlauncher are not activation targets.
-- Persists window size, pinned applications, and launcher settings under `$HOME/.config/applicationlauncher/`.
-- Drag pinned applications onto one another to reorder them in either application grid or list. The drop target is highlighted, and holding a drag near a panel edge scrolls that panel. Order is saved only after a valid drop; Escape or dropping elsewhere leaves it unchanged. Application scrollbars have a reserved gutter so expanded handles never cover icons or change the number of columns.
-- Renders strikethrough in open-window and Recently closed titles as native styling, without changing saved titles or restore metadata.
+You also need a compatible `program-metadata` checkout at the path shown. It is
+not bundled here, and this project does not provide a public clone URL for it.
+Without access to that checkout, a clean build cannot proceed. Progs uses the
+same library, but the Progs GUI does not have to be installed or running.
 
-## Runtime Architecture
+If you relocated the repositories, use the paths in your `Cargo.toml` for the
+build. The launcher wrapper's dependency freshness checks use the sibling
+layout above.
 
-The project builds a native `eframe` / `egui` GUI and a separate user-session daemon.
+### Build and start
 
-- Persistent tracking:
-  `applicationlauncherd` owns the window-feed D-Bus service, records current and closed windows in SQLite WAL mode, and survives GUI closure. The GUI fetches a snapshot only when a generation counter changes.
-- Recovery:
-  State is debounced to disk. The latest automatic checkpoint is offered on every new boot, including after a clean reboot, and after an unclean daemon restart. A confirmed same-boot mass disappearance of tracked windows also creates a protected recovery candidate. The candidate is kept until the user restores or dismisses it, so a launcher or daemon crash while the prompt is open cannot replace it with an empty or partial state.
-- Tiered session history:
-  The daemon separately archives the current session every five minutes and keeps the newest 120 captures (about 10 hours). Once that tier is full, the first outgoing oldest snapshot is promoted to hourly history, then one in every 12 outgoing snapshots, keeping at most 120 hourly entries. The tiers do not overlap: promotion preserves the original snapshot ID, timestamp, window geometry and restore commands rather than copying or recapturing it. Together they hold about 10 hours of detailed history plus five older days during continuous operation. The first archive waits for a complete, nonempty window feed; snapshots are deferred during active restores. Capture timing and promotion progress persist across daemon restarts, missed intervals are not backfilled, and unchanged sessions are still archived. Retention is by count, not wall-clock expiry, so downtime does not expire older entries. A pending recovery decision does not stop these separate archives or allow them to replace the protected recovery checkpoint. Insertion, promotion, pruning and schedule updates are one SQLite transaction. Only the two automatic history tiers are pruned; named snapshots and the recovery checkpoint are excluded. Use `F9` -> `Saved sessions` to select a timestamped five-minute or hourly snapshot and restore it.
-- Restoration:
-  Existing matching windows are reused and repositioned, only missing windows are launched, and unrelated windows are never closed. Terminal replay is restricted to shell/CWD, `codex resume --last`, `agy -c`, `htop`, `nvtop`, and local tmux reattachment or named-session recreation. Codex restoration and cloning preserve an explicitly observed `--dangerously-bypass-approvals-and-sandbox` (including `--yolo`) using an allowlist of replayable options; arbitrary original commands or prompt text are not replayed. Older snapshots without recorded options do not implicitly enable bypass mode.
-- tmux restoration:
-  Local tmux clients are saved with their server socket, session ID/name and creation time, including custom `-S`/`-L` servers. The active pane's directory, supported program kind and allowlisted Codex options are also saved. Live sessions are reattached by exact identity without detaching existing clients. If the session is gone, restoration uses `tmux new-session -A -s NAME -c DIRECTORY` on the saved socket: an existing session of that name is attached without replaying a command, while a new session starts `codex resume --last`, `agy -c`, `htop`, `nvtop`, or a shell according to the saved pane. A snapshot without pane details, or with an unsupported program, creates a shell and reports an adjusted/partial restore rather than guessing a command. Pane content, additional panes/windows, arbitrary commands, and exact Codex session IDs are not saved; `--last` may resume a different Codex session if several share a directory. Remote tmux sessions inside SSH are not reconstructed.
-- Recent window reopening:
-  The newest recently closed window can be reopened globally with `Ctrl+Shift+T`. The KWin shortcut is ignored while Chrome, Chromium, or Firefox is active, preserving browser tab-reopen behavior. A successful reopen removes that entry from the history list.
+From the `applicationlauncher/` checkout:
 
-- Window loading:
-  Uses the KWin event feed for incremental updates, with bounded reconciliation through `kdotool`, then resolves metadata such as title, class, PID, icon, executable path, and terminal child processes.
-- Terminal launch quoting:
-  Cloning and terminal run/CD actions pass Fish and its script as separate `--execute` arguments, without a second command-string parse by xfce4-terminal. Quoted title escape sequences and commands stay intact; titles and directories remain environment data rather than shell source.
-- Terminal titles:
-  Fish's `fish ~/repos/xfce4-terminal` command-plus-directory captions are normalized to `fish - ~/repos/xfce4-terminal - Terminal` without repeating the command. Matching foreground-command captions such as `htop ~` use the same handling, while older directory-only titles remain supported. Spaces and separator characters inside directories stay intact; known local process/pane directories replace abbreviations, but SSH keeps its remote directory and explicit shell label. Tmux session prefixes, strikethrough and spinner markers are preserved, and raw window/pane titles are unchanged. Parsing adds no subprocess, polling or filesystem lookup.
-- Live tmux windows:
-  A read-only background monitor maps each local tmux client to its active pane. Window entries use that pane's foreground program, working directory and actual title, preserving braille spinners and attention markers even when `set-titles` is off. Codex entries match the native tmux desktop title: `tmux: diet - codex: ~/tasks/diet - Check ChatGPT link access - Terminal`, with activity immediately before the directory when present. Both legacy `task | project` titles and newer Codex title selections are normalized using the pane's real directory rather than its abbreviated project label; task separators become ` - `. The session label, directory and task remain searchable. The window PID/executable still identify the terminal emulator; Show Info separately lists the tmux client, server socket, session and pane. Queries are batched per server at at most ten updates/second, publish only the latest state, briefly tolerate unavailable servers, and do not rerank searches for spinner-only changes. Idle shells are checked for entry into tmux every two seconds; no remote SSH pane inference or terminal input injection is used.
-- Window and process version information:
-  Each expanded Show Info process section reports that executable's running version, latest installed local version, local uncompiled-changes status, and both ELF build IDs. The running ELF build ID is coloured using build IDs (or the same executable inode), never just version strings: uncommitted rebuilds can print identical versions while containing different code. This applies independently to the terminal emulator, Fish, Bash, tmux, the active program and other inspected processes. Known noninteractive version switches are probed in a background worker against separately pinned running and on-disk ELF binaries, so deleted old executables retain their real running version after replacement. Unknown executables and shell scripts are never launched for inspection. "Latest" means the local installed binary, not a network/update check or an unbuilt source version. For local checkouts, Progs' published installation links can identify a newer build even while an older immutable release directory still exists (for example, tmux). The executable name and checkout must match, and up to 64 distinct aliases must agree on the same build; ambiguous targets are not guessed. Links and the pinned disk file are checked again after probing, so installation changes during inspection invalidate the comparison. Uncompiled changes use the selected installed build's path with read-only Ninja metadata tools or a bounded Cargo dep-info/source/configuration timestamp check; ordinary Ninja dry-runs are forbidden because they can modify response files or logs. Timestamp results are qualified, not a clean-build certification. Successful complete timestamp enumeration with no newer/missing recorded inputs is shown explicitly even when full build status remains unknown. Ninja's target-reachable always-run triggers, such as Meson revision-header generators, do not by themselves prove uncompiled source changes. Missing/unsupported metadata and invalidated checks still report Unknown. A validated partial scan may show known changed-input counts with an explicit scan-incomplete suffix, but never a successful no-newer observation. Source status is checked again after reopening Show Info and expanding the section; no application is compiled or restarted. A disk binary replaced during inspection is reported as Unknown. Installed Arch package versions remain separate from executable versions. A single worker services at most 16 queued requests and 512 per-popup results; duplicate expansions reuse results. Closing/reopening cancels queued work and discards stale in-flight results. Both process start time and running executable identity are checked to reject PID reuse and exec changes.
-  Only the running **Executable Version (ELF build ID)** value uses the comparison colour: green for matching verified builds, red for different builds, and neutral when unknown or no real ID is available. **Latest version on disk (ELF build ID)** always uses the ordinary value colour. Applicable **Uncompiled changes** observations and compact counts are green for No, red for Yes and yellow for Unknown; explicit uncertainty suffixes are yellow independently of the observation colour. Detailed reasons remain in backend evidence. Loading and unavailable results stay neutral; not-applicable compilation fields are omitted. Native browser headers also accept an existing desktop entry whose current command and statically resolved wrapper chain select the inspected installation. A retained off-PATH image, missing/stale desktop entry, unrelated wrapper target or changed process does not establish that publication. Collapsed header checks use the same proof without package queries or executing wrappers.
-  Node-backed terminal applications are resolved separately from their runtime. A bounded, read-only lookup validates the script against a package.json bin entry and shows its installed package name/version, canonical entry point, and manifest. CLI programs such as Pi that overwrite their command line can be identified through their command symlink; this is explicitly labelled an inferred command lookup, and ambiguous matches are rejected. Installed package metadata is not claimed to be the exact version already loaded by an older process. Node's version, Arch package, ELF IDs and binary freshness are labelled as runtime information, never as Pi's version. No application JavaScript, npm commands, or application --version switches are executed to obtain package metadata. Pi's running code and running extensions fingerprints are coloured independently against their respective installed hashes; the installed hashes remain neutral. Missing, malformed or untrusted comparisons stay neutral. Patch verification, comparison timestamps/reasons and fingerprint coverage remain internal validation evidence rather than Show Info rows.
-- Show Info process trees:
-  Field names use muted grey-based colours by scope: blue-grey for window metadata, green-grey for generic process and loaded-code information, rose-grey for application-specific runtime context, and warm grey for installation/on-disk metadata. Generic PIDs, parent PIDs, start times, working directories and process command lines remain green-grey, including generic process identities inside nested frontend or guest-client records. Rose-grey is reserved for details specific to what runs within an application: script/launch targets, Pi's running entry point, selected extension roots and startup receipt, and tmux/SSH/Mosh session, pane, connection, socket, activity and sizing details. Versions, fingerprints and binary modification times retain the running-process scope; installed-build records retain the installation scope throughout. This classification is explicit and independent of displayed field wording or searchability; values keep their existing colours. Recognized Progs classification badges use their source/role colours wherever they appear, including `[PDP]` in Package, multiple `[PEP]`/`[AEP]` roots, other fields and tree headers. Bare classification values such as `FRK` use the same palette. Only the badge text changes colour; surrounding values retain searchable highlights, red/green build identities or their ordinary colour. Unknown or malformed bracketed text is left unchanged. Styling preserves the exact text, continuous selection, raw strikethrough copying and divider positions, with no new metadata lookup or background polling.
-  Native versions use **Executable Version (ELF build ID)** and **Latest version on disk (ELF build ID)**. Each value includes its own build ID in parentheses, for example `Xfce Terminal 1.2.0-fork0.4.9-46 (4fcbbefb36addaaee2f2948a22e2b808698149fa)`, without separate ELF-ID rows. Only the running version retains the verified green/red comparison colour; the on-disk version always stays neutral, as do missing IDs, unknown comparisons and application-only installation views. Missing-version/build-ID explanations remain visible and identical loading or unavailable messages are not repeated. Running executable image original path shows the path of the file backing the process; resolved installation paths appear in Launch chain without a separate on-disk executable-path row. Package and Root package are omitted for forks, development projects, clones and unmanaged installations, and when no actual package identity is available. Native ownership can show Loading while undecided; inferred upstream Pacman/AUR targets are not owning packages. Real npm manifest identities remain visible for installed Node applications. Upstream-version comparisons are unaffected by package-row visibility. Scoped no-newer-input observations and their checked-input count are green; only the following full-build-unknown caveat is yellow, without changing the selectable/copied text. Interpreted applications retain their own version/build evidence without borrowing their runtime's identity.
-  Generic process fields are ordered Process name, PID, Running executable image original path, Executable Version (ELF build ID), Command line, Working directory, Parent PID, Process start (ticks since boot). Installation fields follow as Name, Type, Capabilities, Comment, Description, Application languages, Build system, Uncompiled changes, Latest version on disk (ELF build ID), Package, available Pacman/AUR and npm versions, Root package, Launch chain, Desktop file and Icon path. Optional fields are omitted when inapplicable, source-specific labels are retained, and loading does not change their relative order. Window-specific details still precede process fields; application-specific tmux details follow generic process identity. Script names remain in their script headings rather than duplicated in process fields. Source checkout is no longer displayed as a separate path row; its underlying metadata still supports source-language discovery and build checks.
-  Process metadata appears before the expensive recorded build-input check completes. Only Uncompiled changes shows `Checking recorded build inputs…`; a separate bounded worker updates that field without blocking other process expansions or overwriting package results. Expanding a previously checked header retains its current-build highlighting while detail rows load. Closing, refreshing, changing the executable or retargeting a launch alias rejects obsolete replies. Queue exhaustion or a failed check produces an explicit Unknown rather than an endless loading state; no new persistent cache is added.
-  Settings -> Show Info -> Scroll Sensitivity controls wheel scrolling in all info windows, independently of either launcher panel. It applies immediately, is saved between launches, and supports 0.1x to 10x speed (default 2.5x). Scrollbar dragging and text selection are unchanged.
-  Process header text (including PIDs, executable paths and deleted-binary markers) is read-only and selectable for copying. Use the arrow beside a header to expand or collapse its details; selecting text does not toggle the section.
-  A recovered shell/Python script name appears separately after Process name. Descriptor-backed scripts such as `/proc/self/fd/3` retain their memfd script name without rewriting the raw command line or replacing the interpreter's process identity.
-  Window Info is a top-down process tree with independent dropdowns, branch connectors, PIDs, executable paths and window-owner/active-process markers. The window-owner dropdown starts expanded and contains titles, geometry, minimization, activation history, desktop entry and window application versions. Other dropdowns contain only their own PID, executable, working directory, command, desktop entry and lazily loaded versions. Tmux session/pane fields appear only under the corresponding tmux client/server, not under Pi or a shell. Pi's installed application metadata stays separate from Node's runtime metadata. Collapsing details leaves the hierarchy visible. Text selection spans the visible tree, including headers; copy selected text with the keyboard or the right-click **Copy** and **Copy HTML** actions.
-  The tree includes the owning process's descendants, so a Pi launcher shows Pi and its SSH tunnel as siblings rather than incorrectly presenting SSH as Pi's parent. Ancestors are included without unrelated application branches. Detached tmux panes retain their actual server ancestry; no false parent-child connection to the terminal client is drawn. Shared terminal/browser processes can cover more than one window. The snapshot is collected once per Show Info opening, a change of target process, or a successful single-program update by a named background worker, not during startup, search, scrolling or each frame. Collection is capped at 32,768 scanned entries, 512 displayed processes, bounded ancestry/descendant depth, 16 KiB per command line and a 500 ms work budget; exited/reused processes and partial captures are reported rather than guessed. Threads are omitted. Reopen Show Info for a fresh snapshot otherwise; spinner/title changes do not refresh it or reset dropdowns/text selection. No process is started, signalled or modified to collect the tree; optional version probes use only the existing noninteractive allowlist.
-- Show Info installation classification:
-  Application tiles show the installed application's on-disk version, Progs installation classification, installed package, available package version, ELF build ID and supported local-build status. Launch chains retain resolved symlink/wrapper paths without describing a browser as its custom launch script. Resolution follows at most 24 file/link steps and reads at most 64 KiB per script. Only literal absolute final `exec` targets and the verified Chromium `CHROME_WRAPPER`/`HERE` template are followed; dynamic, conditional, missing, cyclic or unsupported targets are explicitly unresolved, never evaluated. Scripts are never run, and interpreted applications retain their script identity rather than inheriting their interpreter's version. Every captured launch file/link is rechecked after native metadata probing. An exact Pacman package owner can supply Progs classification and description when its inner executable is not indexed as a launch command; unrelated names and conflicting descriptions are not guessed. A named background worker publishes local metadata first, then optional bounded Pacman/AUR and npm queries, using at most three queued updates. Closing the popup cancels remaining work and rejects late results. Drawing uses captured file-existence state, not repeated filesystem checks, and no application-tile probes run during startup, searching or scrolling. The pane fits its natural content height at 1200 logical pixels wide, subject to screen limits, while retaining continuous text selection.
-  Capabilities (including Progs' primary-role summary) and description are also read from the saved Progs inventory. They appear in application-tile info and in the relevant process-tree sections, with Node applications kept separate from their runtime. Missing or conflicting records show `Unavailable`, rather than borrowing another application's description or treating absent capabilities as a data-only package. These are informational fields, not additional search fields; lookups run only on background workers when Show Info is used.
-  Installation rows display only Progs' current classification initials: Type uses bare codes such as `FRK`, `DEV`, `CLO`, npm's `NET` or Bash's `PDT`, with the existing Progs colours. npm, uv and Cargo tools retain their explicit/dependency/unknown installation roles rather than using obsolete generic source codes; rustup remains `RUT`. Older local aliases are normalized to current names (`FKM` to `FRK`, for example), while legacy generic toolchain codes become unknown-role tool codes rather than claiming an installation reason. Package retains the owning package's name/version followed by a bracketed package code such as `[PDP]`; expanded classification and management names are omitted. They read `$XDG_CACHE_HOME/progs/scan-v1.json` (or `~/.cache/progs/scan-v1.json`) in the existing background info worker, never run Progs or trigger an inventory scan. Exact executable/alias targets take priority; a local source wrapper can identify a compiled binary only when its name and Git checkout both match. Conflicting, absent, unsupported or oversized inventory data reports UNC instead of guessing from the process name. The parser is capped at 16 MiB, 8,192 programs, 32,768 binaries and 65,536 reverse dependency edges; parsed data is reused until the inventory file changes. These classifications describe the last saved Progs inventory, not proof of the running binary's version. Refresh Progs, then close and reopen Show Info for updated classifications. Actual Pacman package versions are retained in the installation row, independently of executable versions and ELF IDs. Node application entry points and their Node runtime are classified separately.
-  Root package shows one original requested target followed by the number of all other installed packages that depend on the inspected package, directly or indirectly. The root is the first target, in command order, from the package's earliest recorded installation transaction whose dependency chain includes that package. Matching uses the current saved Progs dependency graph, not a captured historical graph, so the result is explicitly marked inferred. The displayed version and badge are the root's current Progs metadata; later changes to explicit/dependency flags do not choose a different root. Counts exclude the inspected package and the displayed root, include intermediate dependencies and packages beyond explicit roots, and deduplicate cycles and shared paths. Missing graph evidence produces an explicitly qualified lower bound; absent history, unsupported requests or no matching original target show Unknown rather than selecting an alphabetical/current root. `/var/log/pacman.log` is read without execution or subprocesses, bounded to 16 MiB, 64 KiB per line, 1,024 command arguments, 65,536 historical package/target records and a 200 ms parsing budget. Only completed transactions establish requests; later reinstalls do not replace the first recorded installation. Repository-qualified sync targets, ordinary installer options and version-checked local/AUR package archive targets are supported; skipped `--needed` targets, ambiguous quoting, stdin targets and unsupported options do not invent attribution. The entire available regular log is inspected, not just a recent tail; missing or rotated-away older history cannot be reconstructed. Parsed history is cached until file identity changes, and up to 128 root/count results are cached per inventory and history revision. Reads and traversal run only in the existing on-demand background metadata worker, never in startup, searching, scrolling or frame rendering; no watcher, polling loop, new database or package operation is added.
-- Available package versions:
-  `Latest package (in last Pacman sync)` and `Latest version (AUR)` are separate from the running version and latest binary on disk. Installed executable ownership identifies the package first; Progs can identify an exact package or a local source checkout's name. Unmanaged scripts and npm/uv/Cargo command names are not assumed to identify OS packages. Node application entry points and the Node runtime are checked independently. A dedicated background worker reads `pacman -Si` in configured repository priority order, then tries `paru -Si --aur` when no exact repository package is found. It never refreshes databases, installs, builds or upgrades packages, prompts for privileges, or runs discovered applications. Pacman values reflect the local sync databases and use the compact format `repository/package version (synced 2 hours ago)`, switching to whole days at 24 hours and showing `less than 1 hour ago` for recent syncs. The age uses the complete timestamp and timezone offset of the latest recorded synchronization request in `/var/log/pacman.log`; the record does not prove that every repository downloaded successfully. Only the last 1 MiB of the regular log file is read, off the GUI thread, and the parsed timestamp is cached until the file changes. Ages are recalculated when the info rows are drawn, including cached results; rendering reads only captured timestamps and does not launch a query, read the log, or add a timer or polling. Missing, unreadable, invalid or future sync timestamps show `sync time unknown`; database download/publication timestamps are not substituted. Paru may contact the AUR using only the package name. AUR values use `aur/package version (checked 2 minutes ago)`, with a monotonic timestamp captured only after a successful lookup and preserved through cache reads and worker publication. They show `checked just now` during the first minute, then minutes, hours and days. AUR never inherits a Pacman sync age. Labels follow the structured query source, not the repository name; pending and failed lookups use neutral `Latest version (Pacman/AUR)` labels rather than inventing a sync or check time. Each tool has a three-second timeout and a 64 KiB accepted response bound. Up to 128 results are cached for five minutes (failures for 15 seconds), with default Pacman sync-directory changes invalidating cache keys. The per-popup package queue is capped at 16 requests and sleeps when empty. Ordinary binary metadata is published first and is not blocked by slow AUR queries. Closing or retargeting an info window clears queued work and rejects stale in-flight results; no lookup runs during startup, search, scrolling or unopened process sections.
-- Audio indicators:
-  Rings respond to actual playback samples, not volume-slider values, MPRIS status or a synthetic animation. Each PulseAudio sink input is monitored individually on its output's monitor source, with no default-source or mixed-output fallback. The worker analyses 16 kHz stereo into eight frequency bands (60 Hz to 6.5 kHz) and peaks in 20 ms blocks, publishing at most 25 updates/second. Silence, corking, mute and stale samples clear the indicator. Audio is consumed in memory and discarded, never saved or sent to the GUI; the GUI receives only bounded, quantised levels and displays the latest result rather than replaying an update backlog. Monitoring is capped at 32 streams with requested 100 ms buffers and 256 metadata records, and reconnects with bounded retry delays after server loss. No analysis, audio-server I/O or process spawning occurs in the drawing path.
+```sh
+cargo build --release --locked --bins
+./scripts/applicationlauncher
+```
 
-  Playback-stream change notifications refresh metadata without recreating healthy monitors. PipeWire emits these notifications when a monitor is attached, so treating every change as a disconnection would create a feedback loop and overload the shared audio services. Removal/replacement still invalidates immediately; refreshed identity, device, mute and cork state determine whether a monitor actually needs replacing.
+This builds both the GUI and `applicationlauncherd`. The wrapper starts the user
+daemon when needed. The daemon enables the bundled KWin script for the window
+feed. The daemon keeps recording history while the GUI is closed.
 
-  Audio helpers such as Chrome's separate audio process are matched to their
-  owning browser process using verified same-executable ancestry. This runs only
-  during background metadata discovery, is capped at 16 parents, and stops before
-  unrelated shells or terminals. Distinct browser instances can therefore show
-  playback on the correct window even when their stream only says `Playback`.
-  Multiple windows sharing the same browser process remain ambiguous without a
-  browser-side bridge; the launcher does not guess from the current tab title.
+To make the launcher available by name, create a symlink from the same checkout:
 
-  Window waveforms still require an unambiguous stream owner. A shared browser PID or application name alone does not identify which window contains a playing background tab. When window-specific metadata is unavailable or ambiguous, audio remains indicated on the application tile instead of marking every window as playing. Volume controls remain application/process-wide. Matching uses the full window list, not just the currently searched results, and is cached separately from sample updates.
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -s "$(pwd -P)/scripts/applicationlauncher" "$HOME/.local/bin/applicationlauncher"
+```
 
-  With the optional Firefox AutoConfig bridge installed, the launcher uses Firefox's own audible-tab ownership, including background tabs. A single audible browser window owns that process's measured sound; simultaneous audible windows require exact stream/tab title matches. Window binding requires an exact unique raw title and PID. Duplicate window/track titles or an out-of-date title cannot assign sound to the wrong window: they withhold the window waveform rather than guess. Firefox's delayed speaker-icon removal is explicitly excluded so pause/mute clears ownership promptly. Private runtime files expire after 12 seconds and include the process start identity, preventing PID reuse or browser crashes from retaining old ownership. A stopped reader also expires on the GUI side. No browser I/O is performed during rendering.
+The installer also maintains a symlink to `applicationlauncherd` under
+`~/.local/bin/` and configures its user service. These commands do not need
+root privileges.
 
-  Playback meters are labelled `node.virtual=true` on PipeWire. Plasma therefore excludes these output-only analysis streams from its microphone indicator, leaving real microphone clients such as Whisper visible. The application does not impersonate another mixer, change Plasma settings or hide microphone streams. A native PulseAudio server may not implement PipeWire's virtual-node classification. Connecting meters are retired only after their asynchronous creation completes, with a bounded timeout/context reset, so cancelled creations do not accumulate orphan server streams.
+Make sure `~/.local/bin` is on your desktop session's `PATH`. You can assign
+`applicationlauncher` to a Plasma keyboard shortcut to open or raise it.
 
-  Bar lengths use a slowly adapting shared loudness reference rather than a compressed absolute decibel scale. Measured increases in each frequency band's energy emphasise drum hits and note attacks, with a fast release and brighter strokes at high levels. Bars travel farther inside the existing outer ring footprint. A fixed noise floor and absolute sample-peak gate still suppress silence; steady sound does not generate artificial beats.
+### Add the desktop entry and icon
 
-- Application loading:
-  Scans desktop files, parses launcher metadata, resolves icon names and icon files, and classifies likely settings modules separately from normal applications.
-- Search and sorting:
-  Applies fuzzy matching and custom ordering rules for windows and applications.
+This is optional for launching from a shell. From the checkout root:
 
-  ### Sorting Precedence Rules
+```sh
+mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"
+ln -s "$(pwd -P)/src/assets/applicationlauncher.desktop" "$HOME/.local/share/applications/applicationlauncher.desktop"
+ln -s "$(pwd -P)/src/assets/applicationlauncher.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/applicationlauncher.svg"
+kbuildsycoca6
+```
 
-  #### 1. Applications Panel
-  * **When the search box is empty:**
-    1. **Type**: Regular apps come first (settings modules are pushed to the end).
-    2. **Pin Status**: Pinned applications come before unpinned applications.
-    3. **Sub-ordering**: Pinned apps are sorted by their user-defined pin order. Unpinned apps are sorted alphabetically (case-insensitive) by name.
-  * **When a search query is typed:**
-    1. **Fuzzy Match Score**: Best/closest match score (lowest edit distance) comes first.
-    2. **Exact Prefix Match Boost**: Exact prefix matches are boosted to the top of the matching subset.
-    3. **Pin Status**: Pinned apps come before unpinned apps.
-    4. **Sub-ordering**: Pinned apps are sorted by their pinned order.
-    5. **Type**: Regular apps come before settings modules.
-    6. **Name**: Alphabetically (case-insensitive) by name.
+To give launcher-owned subwindows the desktop icon on KDE Wayland, import the
+[bundled KWin rule](src/assets/applicationlauncher.kwinrule) in **System
+Settings > Window Management > Window Rules**. Append it after existing rules.
+It sets only the desktop-file association for launcher-owned windows; it does
+not change their native IDs, focus, or geometry.
 
-  #### 2. Open Windows Panel
-  * **When the search box is empty:**
-    1. **Application window count**: Applications with fewer open windows appear first.
-    2. **Application Key**: Terminal/application groups remain together and are ordered alphabetically.
-    3. **Console application**: Within a terminal group, console applications with fewer windows come first, then their application key alphabetically.
-    4. **Tmux priority**: Within each console application, tmux sessions appear before regular terminal windows.
-    5. **Window Title**: Alphabetically after transient braille and attention markers are ignored.
-    The optional recent-first mode orders by last activation instead of these grouping rules.
-  * **When a search query is typed:**
-    With recent-first ordering enabled, fuzzy matching still filters windows and provides highlights, but matching windows are shown by last activation, newest first. Unrecorded activation times come last; equal timestamps use activation sequence, normalized title and window ID as deterministic tie-breaks. Toggling ordering applies to the current search immediately. Activation-only changes reorder cached rows without rerunning fuzzy matching; spinner-only updates retain their existing fast path. The application panel keeps its normal search ranking. Otherwise, the normal search order is:
-    1. **Fuzzy Match Score**: Best metadata match across title, app name, class, executable, desktop entry, and path-like context.
-    2. **Application Key**: Alphabetically (case-insensitive) by application class/key.
-    3. **Window Title**: Alphabetically (case-insensitive) by window title.
-- UI:
-  Draws a frameless launcher window, a separate settings popup window, and a separate execution-chain popup window.
-- Single-instance behavior:
-  Uses a Unix socket lock so a second launch request focuses the already-running instance.
+### Build verification and troubleshooting
 
-### Pi Application Build Details
+`cargo build --release --locked --bins` is enough to try the application. For a
+verified release with matching diagnostic artifacts, use:
 
-Application and window/process Show Info share the installed-application fields:
-current launch chain, on-disk version/build ID, package versions,
-build status, installation classification and description.
-Desktop file, icon, display name and comment follow those fields.
-When no desktop entry is associated, Desktop file is `None` and Icon path, Name
-and Comment are `-`. Pending discovery stays `Loading...`; a known expected
-desktop-file path still reports `(missing)` when the file does not exist.
-Running-process identity remains separate even when its path/version matches
-the installed copy. Installed application tiles never invent a PID or claim
-that their on-disk version is a running version. Redundant launcher basename,
-raw/cleaned command, resolved-path and existence rows are omitted; known missing
-desktop files are marked inline.
+```sh
+scripts/build-debuggable-release
+```
 
-Window/process launch lookup runs only in the existing bounded background
-worker when a section is first expanded. Desktop-entry targets must match the
-inspected installation; otherwise verified Progs installation symlinks or the
-known on-disk executable are used. A current chain is not proof of the original
-route used to launch a process. Identification-method details remain internal
-and are not displayed as a Show Info field.
-Hosted Application and Runtime metadata remain independent.
-Pi receipt refreshes also update the launch metadata if its installed entry
-point changes, without reprobing the runtime or package repositories.
+That runs the release-variant checks, archives exact binaries and symbols, and
+publishes the observable pair in `target/release/`. It does not restart running
+processes. To archive an already-built pair without rebuilding, add `--no-build`.
+See [release builds and diagnostics](#release-builds-and-diagnostics) for the build tools and profiles.
 
-Show Info compares forks and Git clones with their upstream Pacman/AUR package
-version. Progs' explicit fork/clone classification controls these inferred package
-lookups; original local projects do not get a package-version row or a redundant
-update-source row. Package-managed applications retain their package-version
-comparison. The on-disk version and uncompiled-changes fields remain separate,
-and hosted applications are classified independently from their runtime.
+The launcher wrapper checks that the GUI and daemon were built from the same
+inputs. It can rebuild a mismatched pair in the background and only replaces
+running launcher components after verification. It does not restart your other
+applications. If the pair matches but the sources are newer, rebuild explicitly.
+Run `./target/release/applicationlauncher` to skip the wrapper's build and
+deployment checks.
 
-Show Info also shows **Application latest package version (npm)** for identified
-npm tools, including scoped packages. It queries the package's `latest` dist-tag
-using the configured npm registry, independently of the installed version and
-Node.js runtime. Native Codex builds identified by their `codex-cli` version
-receive an explicitly labelled `@openai/codex` upstream reference; this does not
-classify the local fork as npm-installed. Manifest bin entries and exact Progs
-npm paths identify other packages, not command-name guesses. Read-only `npm view`
-runs only in a Show Info background worker with scripts disabled, no project npm
-configuration, no installs or upgrades, and a three-second deadline. Results are
-cached for five minutes (failures for 15 seconds), with at most 128 cached
-packages. Missing npm, offline registries and invalid responses are reported
-without displaying registry credentials. No lookup runs while scrolling,
-searching, or with Show Info closed; an in-flight lookup can finish after close
-but its result is discarded.
+If the open-window panel stays empty, first confirm you are in a KDE Wayland
+session and check `systemctl --user status applicationlauncherd.service`. The
+wrapper logs deployment problems in
+`${XDG_STATE_HOME:-$HOME/.local/state}/applicationlauncher/launcher-build.log`.
+If only a desktop entry or icon is missing, check the symlinks, desktop
+session `PATH`, and KDE's desktop-entry cache before troubleshooting the
+tracker. The current [command-line options](#command-line) are listed below.
 
-Expand the Pi process in **Show Info** to see its process details and Node.js
-runtime metadata together, with one executable path and a **Runtime: Node.js**
-field. Its **Application: Pi** child shows the loaded application version, code
-and extension fingerprints and source record paths for the JavaScript and
-extensions hosted inside that same process.
+## Search, window and application actions
 
-Show Info renders Unicode combining strikethrough marks as native styling in
-titles, process headers and metadata. Copying selected text preserves the original
-Unicode text, including the raw window title.
-Selection can span the entire visible process tree, including headings and
-expanded Application/Runtime sections. Right-click selected text for **Copy** or
-**Copy HTML**, which preserves colours and strikethrough with a plain-text fallback.
-Process headings use the arrow pointer without disabling selection; the collapse
-arrows use the hand pointer, and metadata retains the text-selection cursor.
-Ordinary application/process metadata stays captured until the information window
-is closed and reopened or its process identity changes, without periodic full
-reloads. This also applies to inferred on-disk candidates when `/proc/PID/exe`
-is unreadable: permission denial does not start a ten-second metadata/package
-retry. Reopening Info requests fresh data. Pi's lightweight startup-receipt
-updates remain separate.
-Pi's Unicode program marker is normalized to `pi` in launcher titles, carrying
-any strikethrough onto both letters. Raw window and tmux pane titles are unchanged.
+The launcher has two independently scrolling panels. Move across the edge of
+the app grid to switch panels; keyboard selection and mouse hover are separate.
+Running the launcher again raises the existing main window rather than
+creating another copy or raising an unrelated Show Info window.
 
-Process and runtime executable details share the PID section; Application (or a
-Python Script/Module section) is a separate expandable metadata child, not an
-extra process-tree node. Its Interpreter field identifies Python or the captured
-shell implementation; Python is named CPython only when the running image's
-validated CPython version-object evidence establishes that implementation, not
-from its filename, configured environment or current installation. Node.js,
-Java and Electron retain Runtime (for example, Pi's runtime is Node.js), not a
-runtime hosting Node.js itself. This relationship uses the
-application-specific context label colour. Application colours remain independent
-of the runtime's version colour, and collapsing Application does not hide the
-process or runtime executable/version details. Python scripts/modules, Java JARs,
-source files, modules and main classes, and identified Electron applications use
-the same layout. Uncertain application identities and versions remain unknown
-rather than borrowing runtime metadata.
-Hosted application headings use an aligned `Application  Pi` field, without an
-extra indentation level relative to Python's `Script  filename.py` field. The
-label keeps its context colour and the name keeps its independent code status.
-Python files use `Script  filename.py`, preserving the filename extension,
-instead of repeating a Script name field on the interpreter process. Python
-`-m` launches use `Module name: package.module` without inventing a script path.
-Their labels use the application-specific context colour; file-script names
-independently reflect the captured/current script-content comparison. Script
-sections show the resolved script
-path and a different original launch target, meaningful symlink chains, and
-source/package metadata when known. Exact source-project versions are labelled
-`Version (on disk)`; installed distributions use `Installed version`. Neither is
-presented as the running script's version. Unsupported running-version,
-source-change and compilation placeholders are omitted. Desktop-entry fields
-appear only for an actual association with the script, never borrowed from the
-Python interpreter. Empty package, description and capability placeholders are
-omitted too. Discovery remains passive; inspecting a script never executes or
-imports it.
-Script details include the original argument vector, interpreter options and
-virtual/Conda environment when the recorded interpreter launch path can be
-verified against the running executable. An inherited `VIRTUAL_ENV` alone is
-shown only as an unverified hint; inaccessible environment data or `PYTHONHOME`
-overrides are reported rather than guessed. Environment configuration, configured
-base interpreter, installer, installed entry point and package directories are
-on-disk metadata. Declared dependencies have their own expandable section showing
-installed availability, not imported modules or evaluated requirement markers.
-The entry-file SHA256 refers to disk, not a loaded-code fingerprint. Git repository,
-revision and branch metadata are not displayed in Show Info. Inspection is bounded
-and cached, selects only
-environment-path markers rather than exposing other environment variables, and
-never invokes Python, a build backend, Git hooks or worktree clean filters.
-Collapsing Pi's Application section stops its periodic build-receipt refreshes.
-Window Info defaults to 1200 points wide and fits its opening height to the
-visible content plus 8 extra points, within the monitor bounds. Initial
-process-tree/metadata loading gets one additional height fit; later updates and expanded sections scroll without
-continually resizing the window. Manual resizing remains available.
-Each Show Info section lists running-instance details first, including its version,
-ELF build ID, entry point, fingerprints and startup receipt where available.
-Installation paths, launch chains, installed/latest versions, fingerprints and
-desktop-entry metadata follow without an internal divider. Labels omit redundant
-Application/Runtime prefixes, and installation classification is labelled Type.
-Matching values are retained so their distinct sources remain clear; installed
-paths are explicitly labelled.
-Window-owner fields begin with titles, application key, class, window ID, geometry
-and activation history. Console processes omit those window fields. Both then use
-process name, PID, Parent PID, process start, working directory, command line,
-executable path, running version/build ID, installed
-version/build ID, Uncompiled changes, Type, Package, available package versions,
-Root package when applicable, Launch chain, Desktop file, Icon path, Name, Comment,
-Description and Capabilities. The lossy command
-summary remains available for search/title metadata but is not shown in Show Info.
+### Keyboard shortcuts
 
-Coherence's installer writes `coherence-build.json` beside the selected Pi
-package's `package.json`. Pi's running-build extension writes
-`$XDG_RUNTIME_DIR/pi/processes/<PID>-<startticks>.json`, preserving its startup
-identity while updating the latest installed comparison. ApplicationLauncher
-reads both records. Pi's `Running version (code fingerprint)` and
-`Installed version (code fingerprint)` rows show `version (SHA-256)` rather than
-separate code-fingerprint rows. The running value is green or red according to
-the SDK-code comparison, independently of the separate running-extensions
-fingerprint. Installed values remain neutral; a stale or unverified comparison
-cannot attach an unassociated receipt hash to the selected installed version.
-Missing or unverified fingerprints appear as `Unknown` and remain neutral,
-without adding a separate build-status row.
-A package version or matching Node ELF alone never proves that the running Pi
-has current patches.
+| Shortcut | Action |
+| --- | --- |
+| `Up` / `Down` | Move through the current panel or app grid |
+| `Left` / `Right` | Move across the grid or switch panels at its edge |
+| `Enter` | Activate the selected window; for an app, open a matching window or launch it |
+| `Escape` | Close the active launcher or popup |
+| `F5` | Refresh the relevant list |
+| `Ctrl+P` | Pin or unpin the selected application |
+| `Ctrl+Shift` + arrow | Reorder a selected pinned app (up/down in the list, arrows in the grid) |
+| `F9` or the `H` button | Open Window History and Sessions |
+| `F10` or the gear button | Open settings |
+| `Ctrl+Shift+T` | Reopen the latest eligible closed window; Chrome, Chromium, and Firefox retain their own shortcut while focused |
 
-Records must belong to the current user, match the process PID and Linux start
-ticks, and reside in private runtime directories. Reads reject symlinks,
-non-regular or oversized files, malformed identities, unsafe permissions and
-comparisons more than 90 seconds old. Each JSON read is limited to 512 KiB.
-Missing or inconsistent evidence remains **Unknown**, including older Pi
-processes which have not loaded the receipt publisher yet.
+### Search, sorting and live titles
 
-Only an expanded Pi process section requests a comparison refresh, at most once
-every two seconds. A background worker rereads the small records and selected
-Node package metadata; it does not rehash the SDK, invoke a package manager,
-reprobe Node, contact Pi or inspect chats. Closing or collapsing the section
-stops these refresh requests. Pi itself is responsible for keeping the
-comparison current and stating the fingerprint's finite coverage.
+Search preserves the shared matcher's token, typo and field-ranking rules.
+Punctuation-only queries match literal symbols, not patterns, globs, shell
+expansion or regular expressions. As an example, search for a project path to
+find its terminal, a pane's task title to find a Codex session, or an app name
+to see both existing windows and its launcher.
 
-### Optional Firefox Audio Bridge
+With no query, the right panel puts regular apps before KDE system modules.
+Within each category, pinned apps use your saved order and the others sort by
+name. Search results prioritize the fuzzy score and prefix matches, then pins
+and stable name/type ordering. In the left panel the default grouping keeps an
+application's windows together and uses group size and application name; terminal
+groups also take the foreground application and tmux into account. Click the
+ordering control next to the window count to switch to recent-first. This changes
+the order of both default and matching windows without changing what matches.
+The application panel keeps its normal ranking.
 
-Install once, then start Firefox normally at your next convenient browser restart:
+Window titles show available working-directory and foreground-program context.
+A background tmux monitor maps the local attachment to the active pane, so the
+session name, working directory, task title and spinner can appear even when tmux
+does not update the native title. Strikethroughs and attention indicators retain
+their meaning. Raw window and pane titles remain inspectable in Show Info.
+Spinner-only frames do not reorder search results or rewrite saved history.
+
+An optional version-checked field-rank model can rerank the leading 256 matches:
+set `APPLICATIONLAUNCHER_FIELD_RANK_MODEL` or supply
+`$XDG_STATE_HOME/applicationlauncher/field-rank-model.json`. Missing, invalid or
+inactive models leave the normal deterministic ranking in place.
+
+### Window and application menus
+
+| Action | Behaviour |
+| --- | --- |
+| **Show info** | Inspect the selected running window or installed app, not whichever application currently has keyboard focus. |
+| **Open window** | Raise the exact window. When geometry is available a temporary red border identifies it. The overlay is excluded from window counts and restore snapshots. |
+| **Open new window** / middle-click | Launch a new instance through the associated desktop entry or supported application launch route. This can still be handled by an app's own single-instance policy. |
+| **Update window** | Choose one outdated XFCE Terminal window or review eligible outdated windows. This targets the terminal that owns the window, not any one foreground program. |
+| **Clone window** | Open a new terminal with the known working directory and a supported recipe (Codex resume, `agy -c`, `htop`, or a fresh Fish prompt), or reopen a directory in Dolphin/PCManFM or a URL visible in a Chrome-like title. Otherwise request a normal new window. This does not duplicate a browser tab set, shell state, arbitrary commands or a live tmux pane. |
+| **Volume Control** | When the window has matched playback streams, adjust their volume or mute. Streams from the same identified process can be grouped. |
+| **Close window** | Ask KWin to close the selected window, not kill every process of the application. |
+| **Pin** / **Unpin** | Keep a desktop entry in the saved pinned order. Drag between pinned entries in either app view, or use the keyboard shortcuts above. |
+| **Show in Progs** | Open Progs for the exact selected desktop entry. A unique result can be selected automatically; a shared wrapper is not resolved by guessing the app name. |
+
+### Run or change directory in a terminal
+
+**Run in Terminal** uses one interactive Fish shell. After startup it submits the
+command through Fish's normal reader, so the shell shows the prompt, normal
+history, pre/post-command hooks, timing and exit status as configured. It returns
+to that same shell after the command finishes, even if the command is unknown.
+Your normal Fish history policy still applies; avoid entering secrets that
+should not be recorded.
+
+**cd in Terminal** opens a fresh shell with the requested working directory.
+Directory and title values are passed without interpreting them as shell source.
+Both actions can be hidden in Settings.
+
+### Attention prompts
+
+The window panel can highlight attention requests. The separate **Auto-send
+Enter on Attention (5s)** setting is **off by default**. If enabled, the daemon
+can send Enter to a uniquely matched active XFCE Terminal tab when the window's
+title reports action required. It uses the terminal's D-Bus API, not a simulated
+keypress to whichever window has focus, and skips ambiguous matches and windows
+being updated. Enable it only if you want the launcher to accept such prompts;
+the title is not a guarantee of what the prompt does.
+
+## Window history and workspace recovery
+
+Press `F9` and choose **Recently closed** to reopen an individual window or
+**Saved sessions** to select an automatic or named snapshot. `Ctrl+Shift+T`
+reopens the latest eligible entry without opening the history window. A
+successful reopen removes that entry from Recently closed.
+
+The daemon saves a rolling set of 120 five-minute snapshots and up to 120
+older hourly snapshots. Named snapshots and the recovery checkpoint are not
+pruned by this schedule. After reboot or an unexpected loss of windows, a
+recovery prompt can offer the last protected state; it is retained until you
+restore or dismiss it.
+
+Restoration reuses matching windows and opens missing ones. It does not close
+unrelated windows. Restored windows are repositioned when reliable placement
+information is available. A report distinguishes verified placement from
+adjustments and failures.
+
+| Saved item | What can be restored |
+| --- | --- |
+| Browser | The application window. Tabs and URLs depend on the browser's own restore feature. |
+| File manager | The saved directory when the path is known and available. |
+| Terminal | Working directory and a supported launch recipe. Shell state, scrollback, and arbitrary commands are not snapshots. |
+| Local tmux | Reattachment to a surviving session by its exact identity, without restarting its programs. If it no longer exists, the saved information can recreate the session but not its full layout or unsaved pane state. |
+
+### What a restore can reconstruct
+
+A snapshot stores window identities, supported launch recipes and placement,
+not process memory. Each snapshot shows its window count, age and the daemon
+version that produced it, where recorded. Hover the version to see its exact
+build identity. **Save current session** creates a named snapshot; **Restore**
+and **Delete** act on the selected snapshot. **Clear history** on the Recently
+closed tab clears closed-window records instead.
+
+Restored applications run in independent user systemd scopes. Literal
+arguments such as tmux's `$6` are not treated as variables. Results distinguish
+**Exact**, **Adjusted** (for example when the original layout, desktop/activity
+membership or skip-switcher state cannot be reproduced), and **Failed**. A
+changed placement or missing launch recipe is not silently counted as exact.
+
+A saved tmux attachment includes its local server socket and session ID,
+name and creation time, including custom listeners. An exact surviving
+session is attached without replacing its panes or detaching another client.
+For a missing session, the restore recipe can start a new one in the saved
+directory with a supported foreground app or fresh shell. It cannot recreate
+unsaved state, arbitrary commands, extra panes/windows, or remote tmux behind
+SSH. Codex snapshot replay may use `resume --last`, and agy may use `-c`;
+these need not reopen the conversation that was visible when the snapshot
+was taken. An [in-place update](#updates-and-recovery-plans) refuses to guess
+a conversation this way.
+
+## Settings, commands and local data
+
+Open Settings with `F10` or the gear button.
+
+| Settings group | Controls |
+| --- | --- |
+| General | Global interface scale and whether text-selection cursors use an I-beam |
+| Application panel | System modules, icon-grid mode, icon and tile sizes, app names and font size, padding on each edge, and scroll sensitivity |
+| Open window view | Show launcher window, icon size, padding, row and line heights, text spacing and font sizes, path/command display, last activation, Run/CD shortcuts, attention automation, and scroll sensitivity |
+| Show Info | Independent wheel scroll sensitivity |
+
+Window size, panel settings and pinned order persist. **Show Launcher Window**
+only affects the main launcher row; it does not save the launcher as a session
+window. Dates are displayed as `DD-MM-YYYY` without changing stored timestamps.
+
+### Command line
+
+| Command | Effect |
+| --- | --- |
+| `applicationlauncher` | Open or raise the existing launcher |
+| `applicationlauncher --close-on-blur` | Dismiss the launcher when it loses focus |
+| `applicationlauncher --theme THEME` | Override automatic icon theme detection |
+| `applicationlauncher --show-terminal-info PID WINDOW_UUID` | Open only the verified XFCE Terminal window's Show Info |
+| `applicationlauncher --version` / `--build-id` | Print the product version or exact application build ID |
+| `applicationlauncher --build-info` / `--lifecycle-build-info` | Print build provenance or the embedded lifecycle identity for verification |
+| `applicationlauncher --diagnose auto` | Capture bounded evidence from the running GUI and daemon; see [release builds and diagnostics](#release-builds-and-diagnostics) |
+| `applicationlauncher debug-doctor` | Check diagnostic attachment, symbolization and capture prerequisites |
+| `applicationlauncher replay RING_OR_BUNDLE` | Replay saved boundary events into a deterministic state summary |
+| `applicationlauncher --help` | Display the help for the selected build |
+
+### Local files
+
+| File or directory | Purpose |
+| --- | --- |
+| `~/.config/applicationlauncher/settings.txt` | Launcher preferences |
+| `~/.config/applicationlauncher/window_size.txt` | Launcher window size |
+| `~/.config/applicationlauncher/pinned_apps.txt` | Pinned desktop entries and their order |
+| `$XDG_STATE_HOME/applicationlauncher/history.sqlite3` | Open and closed window records, recovery state, automatic snapshots, and named sessions |
+| `~/.config/systemd/user/applicationlauncherd.service` | Persistent user-session tracker |
+| `$XDG_STATE_HOME/applicationlauncher/` | Private recovery plans, verified build archive, flight recorders, panic logs and diagnostic bundles |
+
+If `XDG_STATE_HOME` is unset, the state directory is
+`~/.local/state/applicationlauncher/`. See [recovery plans](#if-an-update-fails)
+and [diagnostic evidence](#capture) for what those records contain.
+
+## Show Info and build metadata
+
+Right-click a window and choose **Show Info** to see which process owns it
+and what is running inside it. Expand a process to inspect its own fields.
+Window properties such as the KWin ID, title and geometry belong to the
+window owner. A terminal, its shell, its tmux client and a program in a tmux
+pane can all have different versions and different restart actions.
+
+Right-click an application in the app panel to inspect the installed copy
+without selecting a running window. This view does not infer a running PID
+or running build from an installed executable. You can keep several Info
+windows open to compare them. Choosing **Show Info** again for the same
+target raises its existing window.
+
+You can select text across the visible tree. **Copy** retains the original
+text, including any strikethrough markers in raw titles; **Copy HTML** also
+retains the formatting. Ordinary metadata is captured when inspected.
+Exited processes can disappear from the tree; close and reopen Show Info
+to capture new processes or recheck installed metadata. Image loaders and
+their sandbox wrappers are hidden when positively identified. Use **Show
+image-loader helpers** at the bottom to include them.
+
+### Open Show Info from XFCE Terminal
+
+A compatible XFCE Terminal **Show Info** menu calls
+`applicationlauncher --show-terminal-info PID WINDOW_UUID`. The command finds
+the exact terminal PID and lifetime window UUID in terminal D-Bus and KWin
+records. It refuses a closed or ambiguous target, not switching to a
+same-titled window. If no launcher is open, it starts an info-only window.
+If the launcher already exists, it keeps the search window separate and
+does not raise it instead of Show Info.
+
+The process tree follows actual process ancestry. A shell's Pi process and
+backend tunnel can appear as siblings, and tmux panes do not become Unix
+children of the client that currently shows them. A shared browser or
+terminal owner can have child processes for more than one window. Threads
+are not listed. Current selections and scroll positions do not reset on a
+title's spinner frame.
+
+### Running and installed builds
+
+| Field | What it answers |
+| --- | --- |
+| **Running executable image original path** | What path Linux reports for the running executable via `/proc/PID/exe`. A `(deleted)` suffix means that directory entry no longer names the running image. The process can keep running and the same pathname can now point to a different build. |
+| **Executable Version (ELF build ID)** | Which native image the process is running, when it can be read. When identity can be compared, a matching running build is green and a mismatch is red. |
+| **Latest version on disk (ELF build ID)** | Which native image is installed at the verified launch target. It is not a package repository version or a colour-coded recommendation to update. |
+| **Uncompiled changes** | Whether known build inputs differ from the recorded build inputs. Green means no detected changes, red means changes, and yellow marks uncertainty. Missing coverage can leave the full build status unknown even when no recorded inputs changed. |
+| **Latest package (in last Pacman sync)** and other upstream versions | What version is known from the package source. The last sync can be old, and an upstream package for a fork is labelled as an upstream comparison, not its owning package. |
+
+The command line, the running image and the current **Launch chain** can all
+differ: a symlink can change, a wrapper can replace itself, and argv can be
+rewritten. If the running image is unreadable, a separately labelled on-disk
+candidate is not treated as proof of what is running. Not-applicable fields
+are omitted where possible instead of taking up space with placeholders.
+
+Field labels use blue-grey for window information, green-grey for generic
+process and loaded-code evidence, rose-grey for program-specific context
+such as script targets and tmux sessions, and warm grey for installed
+metadata. These label colours are separate from build status on the values.
+
+### Scripts and hosted applications
+
+An interpreter's executable and a script running inside it are different
+kinds of evidence. The process row shows the interpreter's native build.
+A script or hosted application section shows the entry point and whatever
+launch, source or startup evidence is available for that program.
+
+- Python can show **Interpreter**, the script and its arguments, its virtual
+  environment and interpreter path, the configured base interpreter, package
+  directories and project dependency metadata. **System packages
+  (configured)** describes whether global Python site-packages are visible in
+  the environment, not whether it can run other system programs. An on-disk
+  script hash alone cannot establish which bytes the process started with.
+- Where a Bash launcher retained a verified script image, the script section
+  can distinguish that retained content from the current source file. A
+  sealed `memfd` is an anonymous open file, not a missing source checkout.
+  Write and resize seals describe what can still be changed in that retained
+  file. A pathname match alone does not prove that an ordinary script is
+  unchanged.
+- **Application: Pi** describes the JavaScript and extensions hosted by the
+  Node.js process. The runtime's ELF build is separate. The running code and
+  extension fingerprints are compared independently against their installed
+  counterparts, so current code and stale extensions can show different
+  colours. A validated startup receipt provides running evidence; an npm
+  version is a separate upstream reference.
+
+### Interpreter and hosted-app details
+
+- **Python:** Use the **Script** or **Module name** child to inspect a file
+  or `-m` target separately from the interpreter process. It can report
+  original arguments and interpreter options, virtual/Conda environment,
+  `pyvenv.cfg`, configured base interpreter, the creating tool (e.g. uv),
+  site-packages, dependencies and a separately expandable **Referenced
+  project modules** section. Its static references describe on-disk files,
+  including conditional references, not imports proven to have run.
+  Configuration alone does not prove which script bytes were loaded;
+  **Script SHA256 (on disk)** is explicitly the current file.
+- **Bash and retained scripts:** A verified retained script image can show
+  the original and installed source hashes separately. `/memfd:NAME (deleted)`
+  is an anonymous open file, not a missing checkout. Write and resize seals
+  describe which changes are blocked. Heading context identifies the script
+  without replacing the native shell process identity or duplicating the name.
+- **Pi:** The runtime's native Node.js build is separate from the hosted
+  JavaScript version and entry point. A validated startup receipt can show
+  the running code and extensions fingerprints, selected extension roots
+  and installed build manifest. Each running fingerprint compares against its
+  own installed reference; a matching code build does not prove extensions
+  match. Installed fingerprints stay neutral. Missing or untrusted receipts
+  do not establish freshness. Expanded Pi sections can refresh receipt
+  evidence without repeating package/repository lookups.
+- **Other hosted code:** Known Node entry points, Java JARs/modules/classes
+  and Electron apps have a separate application identity when proven.
+  A native process's executable still belongs to its own PID section;
+  a hosted code child is metadata, not an extra OS process.
+
+### Where the metadata comes from
+
+The launcher combines Linux process evidence, local files and package
+records, and metadata from the shared `program-metadata` library. Progs can
+add information about installed programs and launch origins when available;
+it is not needed to list windows or launch desktop entries. See
+[the source workspace setup](#prepare-the-source-workspace) for
+the build-time dependency.
+
+Installed metadata can include application language, build system,
+description, capabilities and package ownership. `FRK` (fork) and `DEV`
+(development checkout) describe installation origins, not freshness.
+Package and Root package are omitted when there is no package owner.
+Root package is inferred from available install history and the current
+dependency graph. Pacman comparisons use existing sync data without
+refreshing it; optional upstream lookups such as npm run in the background
+and do not install anything.
+
+**Desktop file** shows the associated entry or `None`. Additional matching
+entries are appended in the same field with context in parentheses. A
+per-user entry can override a system entry with the same desktop ID.
+Different IDs are only grouped when the lookup can verify a shared
+installation; a matching display name is not enough.
+
+### Package, desktop and build evidence
+
+A package-installed executable can be compared using verified package and
+file ownership without a desktop entry or PATH alias. An app loaded through
+Node, Python, Java or Electron stays separate from that runtime. The runtime
+cannot supply the hosted application's version, description or build system.
+When proven, supported compiled metadata or a private loaded library can
+supply the running version without launching the app. For example, Mousepad's
+running version can come from its actual mapped private library, whereas
+the installed version comes from the current loader target. Equal main ELF
+build IDs do not prove both loaded libraries match.
+
+Version and build-ID reads are pinned to the corresponding images, including
+a deleted original. Unknown programs and launch scripts are not executed
+to resolve them. Fixed native version probes are a targeted fallback
+restricted by the shared reader's trust policy, or a local exact-path
+grant in `$XDG_CONFIG_HOME/program-metadata/version-probes.toml`
+(default `~/.config/program-metadata/version-probes.toml`). Inferred
+argv-only paths do not qualify for those probes.
+
+**Package** and **Root package** describe actual package ownership and
+inferred install provenance, not an upstream comparison. Pacman reads the
+last sync data instead of starting a sync. Identified AUR packages may be
+queried online; concurrent identical requests share the in-flight lookup
+rather than adding a persistent result cache. An identified npm tool can
+show the registry's `latest` dist-tag separately from its installed version,
+loaded code and runtime. An upstream reference for a fork does not make it a
+package-managed installation.
+
+Record-based input checks apply to source builds when supported (such as
+Cargo inputs or a Ninja target graph), not to Pacman/AUR executables or
+unbuilt interpreted sources. Newer and missing recorded inputs are distinct;
+newly added, unrecorded inputs may remain unknown. This is not a clean-build
+certificate, and inspection does not run a build. Package-managed installs
+do not get a source build-system field. A checkout with insufficient
+evidence can have an explanatory Unknown rather than a fabricated tool.
+Language, capabilities and exported entry points reflect available evidence
+for that exact target, not a neighbouring command's metadata.
+
+Desktop entries with the same ID include effective and overridden copies
+under XDG precedence. Additional IDs can appear in the same **Desktop file**
+field when their entry points match the same verified application; a shared
+display name alone is insufficient. Different flags remain distinct.
+Annotations identify the precedence and target; Name, Comment and Icon
+come from the primary entry without merging other records.
+
+### tmux client and server
+
+The client and server have separate process entries. On the client, expand
+the **Session** row below **Desktop file** for the exact attachment's pane,
+working directory, foreground program, sizing, transport, and available
+connection details. Keyboard idle time is distinct from network packet age.
+An unavailable network field does not mean the client is disconnected.
+
+The server shows its listener, host, capture time, sizing monitor and
+counts below **Desktop file**. Expand its session and client groups for
+details, including detached sessions. Its installed native build is
+identified by the ELF build ID, not a second installed SHA256 field.
+
+Detailed inventory uses the optional `tmux-mosh` collector. Opening a tmux
+section can request a background, read-only capture of the matching server.
+Unavailable helpers, unsupported servers and changed identities are
+reported rather than filling the record with data from another attachment.
+The inspection does not attach, detach, start, or update tmux.
+
+## Updates and recovery plans
+
+An **Update** restarts a supported target using an already installed build.
+It does not compile, download, or upgrade a package. Read the scope before
+confirming: replacing a terminal, reconnecting a tmux client and replacing
+a tmux server are three different operations.
+
+### What an update restarts
+
+| Action | What changes |
+| --- | --- |
+| **Update window** for XFCE Terminal | Replaces the terminal at the same placement. tmux tabs reconnect to existing sessions; supported non-tmux programs restart. |
+| **Update** for Fish, Codex, Pi, or `agy` | Restarts that program in its tab or pane. For supported agents, the exact saved conversation must be verifiable. |
+| **Update client** for tmux | Reconnects that terminal tab to the same tmux session. The server and pane programs keep running. |
+| **Update tmux server** | Restarts that server and recreates its supported sessions. This interrupts their programs and needs separate confirmation. |
+| **Restart CopyQ** | Restarts CopyQ through its user autostart service after confirmation. |
+
+### Update one or more terminal windows
+
+Choose **Update window** in the launcher or **Update** next to an outdated
+XFCE Terminal window owner in Show Info. Choose **This window** for that
+exact window, or **All outdated windows** to review and confirm a bulk
+update. The first choice starts validation and shows progress and errors
+inline without opening a second launcher review. The terminal's own
+**Update in Place** menu uses the same daemon policy with its own confirmation.
+
+The replacement uses the same placement. tmux tabs reconnect to their
+existing server and sessions: the server and pane programs keep running.
+Outside tmux, supported shells and programs (including Codex, htop and
+nvtop) restart instead. A direct Codex session must be idle and have an
+identifiable saved conversation. It resumes that exact conversation and
+returns to Fish when Codex exits. A persistent MCP or code-mode helper
+alone is not proof of active work. Busy or unverified targets are refused.
+
+Supported non-tmux programs include Fish, Bash, Zsh, Codex, htop and nvtop,
+subject to the captured tab and arguments. A non-tmux Pi tab blocks
+whole-window replacement, and direct agy is supported by the agy-only
+action, not the whole-window recipe. Pi or agy inside tmux keeps running
+because the terminal update only reconnects the client. If a window is
+running something the preview cannot safely restart, the entire window
+is not replaced. Bulk updates let you review each window, tab, replacement
+and eligibility result, choose which eligible windows to update, refresh
+the preview, and confirm interruption.
+
+With native holds, the old terminal can remain until replacement identities
+verify. On the compatibility path, a replacement is staged and positioned
+before the original programs stop. The old terminal may then close normally
+when its child exits. Both paths check the installed and running identities
+again; a compatibility update is not an unconditional force-close.
+
+Recent compatible terminals can supply exact tab metadata and cooperate in
+the handoff. For older terminals without the native window-hold API, the
+daemon can stage a replacement through the terminal's CLI and restore it
+through KWin. Without tab metadata, the fallback requires one unambiguous
+KWin window and one verifiable controlling-PTY session. It cannot safely
+infer multiple tabs, arbitrary commands or which process belongs to a tab
+from window titles. Both paths use the same restart eligibility checks.
+
+Window updates bind the selected and original native images by open file
+descriptors. Neither path copies executable files or computes content
+hashes of them for handoff. This is separate from reading build IDs and
+from the evidence required by individual application adapters.
+
+### Update one program
+
+Use **Update** beside the target process in Show Info. The preview identifies
+what will restart; click the update button to confirm. When this succeeds,
+the confirmation closes and Show Info recaptures the process tree. If it
+fails or is refused, read the status before retrying.
+
+| Program | Eligibility and restart |
+| --- | --- |
+| Fish | An idle shell without unrelated jobs. The replacement returns to a fresh prompt in that tab or pane. |
+| Codex | Exact saved conversation and verified idle state. Related child-agent state can be checked; ambiguous conversation identity is not replaced with `--last`. |
+| Pi | Verified outdated build, supported Radiance launcher, and exact project session. An active tool, an unrelated job, or an unverified session blocks the update. The launcher's verified SSH tunnel can be restarted with it; an arbitrary SSH process is not assumed to belong to Pi. |
+| `agy` | Verified exclusive conversation lock and local save. The replacement selects the exact conversation, not the latest one. It preserves the relevant desktop and SSH login environment without persisting those values or copying credentials. Success does not verify Google sign-in. |
+
+In tmux only the selected pane's program restarts. Outside tmux, a program
+update requires a terminal with the tab restart API. This is not a way to
+transfer a live child process between PTYs or preserve shell-local state.
+
+A Codex activity check reads bounded turn-state evidence for the exact
+conversation, including related child-agent records. Persistent MCP and
+code-mode helpers are not by themselves active tools. A model turn without
+a tool subprocess still counts as busy. Missing, unreadable or conflicting
+activity evidence can still prevent an update. The daemon revalidates it
+rather than assuming an old preview still applies. After a supported
+restart, Codex runs under interactive Fish so exit or failure returns to a
+prompt instead of closing the tab.
+
+Pi resumes the exact project session through its verified Radiance launcher.
+The backend verifies the launcher, activity marker, session and any owned
+tunnel rather than trusting the process title `pi`. The older Bash route uses
+a verified sealed launcher image. The Python route checks the installed
+interpreter, startup profile, private PID/start-bound connection receipt and
+live port lock. Unrelated SSH workers or active tool jobs still block it.
+
+An agy restart uses `--conversation` for the verified save rather than
+`--continue`. The memory-only login environment overlay preserves absent
+variables as well as present ones. Signing in again may still be required if
+the service itself has changed the required permissions.
+
+### Update a tmux client
+
+**Update client** reconnects the same local terminal tab to the same session
+on the same existing server. Neither the server nor its pane applications
+restart. The updater verifies the client, listener, target session, and
+replacement compatibility before detaching. It refuses unsupported
+attachment modes, unsafe detach behaviour and unrelated shell jobs instead
+of modifying the server's configuration.
+
+### Update a tmux server
+
+The server's **Update** preview lists the exact listener, sessions (including
+detached ones), programs to restart, and remote attachments to disconnect.
+Confirming it interrupts **all sessions on that server**, not on any other
+server. The daemon verifies local tab handoffs, supported pane recipes and
+replacement startup before stopping the original server. Unsupported
+layouts, ambiguous clients or unverified applications can block the preview
+or final preflight. Update any older terminal that cannot hold its local tab,
+then request a new preview.
+
+The new server recreates the supported windows and pane layouts and local
+clients reattach in the same tabs. Verified remote Mosh clients disconnect
+and must reconnect manually; the updater does not kill Mosh itself.
+Scrollback, shell-local state and runtime-only tmux options are not saved.
+The old server's colour preferences, including unset values, are carried
+forward so the updater's own environment does not override them.
+
+After confirmation the dialog becomes a progress and results view. It
+reports server replacement, local reattachments and per-pane results
+separately. If the server and attachments are valid but a program fails to
+return, the result is **completed with warnings**. Working panes stay
+running. Restore only the affected programs with the exact saved recipe;
+do not restart the server again just to retry one application.
+
+The preflight rehearses the new server on a private socket with startup gates
+closed. Grouped sessions, linked windows, unsupported programs, unrelated
+jobs, too many panes or ambiguous local handoffs are refused before shutdown.
+Remote clients must have verified Mosh ancestry to be disconnected without a
+local tab handoff. The confirmed operation targets one specific PID, process
+start and listener, with automatic server creation disabled for later
+commands. An unexpected first-start failure can be retried only while the
+listener remains unused and no application gate has opened.
+
+Restored panes are verified under shared startup deadlines rather than giving
+each slow application a fresh serial timeout. Pi recovery verifies the local
+conversation and process independently of backend availability. Colour-related
+settings such as `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and
+`COLORTERM` are preserved, including intentional unset values. A failed pane
+does not roll back verified running panes. Topology, replacement-server or
+client handoff failures remain operation failures, not a success message.
+
+### Restart CopyQ
+
+The verified CopyQ window owner offers **Update** even when build freshness
+is unknown or current. **Restart CopyQ** confirms a restart of
+`app-com.github.hluk.copyq@autostart.service` so it loads the installed
+program. It does not install a package or restart other applications.
+
+### If an update fails
+
+Before the shutdown stage, a refusal should leave the original target
+running. After shutdown has begun, inspect the report and recovery plan
+before retrying. A missing original window or a failed application resume
+is not reported as a successful restart.
+
+- If an **Update** action is absent, the target may not be supported or
+  a newer installed build may not be verified. Check the running and
+  installed evidence separately and reopen Show Info for a fresh capture.
+- **Codex activity could not be verified** does not necessarily mean that
+  the conversation is busy. The updater needs readable, consistent
+  evidence tying idle state to that exact conversation before it stops it.
+- When a tmux client or local terminal binding cannot be identified, use
+  the exact session, client PID or listener named by the preview to
+  identify the affected window or tab. Do not substitute a session just
+  because its name or title looks similar.
+
+The report links to private state below
+`$XDG_STATE_HOME/applicationlauncher/` (default
+`~/.local/state/applicationlauncher/`):
+
+| Record | Purpose |
+| --- | --- |
+| `lifecycle/<operation-id>/` | Terminal-window plan, stage journal and actual per-window result |
+| `application-updates/<operation>/restart-plan.json` | Individual program and tmux recovery recipes |
+| `restart-events.jsonl`, `restore-status.json`, and `result.json` in the tmux server operation directory | Startup attempts, bindings, application results and failing stages |
+
+Recovery plans are retained until manually removed. They identify the
+original target and how to relaunch it; they are not copies of executable
+files, unsaved data or running process memory. F9 snapshots are a separate
+workspace restore feature.
+
+### Ownership
+
+`applicationlauncherd` owns policy and coordination through its versioned
+`/Lifecycle` interface. The GUI selects scope, obtains consent and displays
+results. XFCE Terminal supplies native tab/window information and handoff
+mechanisms; it does not decide how to resume Codex or Pi. Confirmed operations
+use separate transient user workers so closing the GUI does not abort one.
+Restarts and workspace restores are serialized to avoid competing changes.
+
+See [release builds and diagnostics](#release-builds-and-diagnostics) for finding timing records and collecting
+diagnostics, and [Architecture](#architecture-and-project-layout) for the regular window feed.
+
+## Playback indicators and Firefox integration
+
+A playback waveform around an app or window icon means that the launcher
+measured sound from a corresponding playback stream. It is not an animation
+based on the volume slider. When there is sound but its window is ambiguous,
+the app tile can show the waveform without marking every window for that app.
+Mute and volume actions operate on playback streams, not on individual tabs.
+
+### What is measured
+
+The audio worker monitors individual sink inputs through PulseAudio or
+`pipewire-pulse`. It uses output monitors only: it does not record the
+microphone or fall back to the system's default recording source. Samples are
+discarded after analysis. The GUI gets levels, not audio samples. Silence,
+mute, corking and stale samples clear the indicator.
+
+A background matcher ties streams to their owning apps and windows.
+Browser audio helpers can be attributed to their browser process, but a
+shared PID cannot identify which window owns an audible background tab.
+The launcher withholds a window waveform when it cannot verify ownership.
+On PipeWire the output-only monitors are marked as virtual so Plasma can
+distinguish them from real microphone clients.
+
+### Optional Firefox bridge
+
+The bridge provides Firefox's own audible-tab ownership for more precise
+window attribution. It can identify a playing background tab. Where
+several Firefox windows are audible, ambiguous or stale titles still
+prevent a window-level match rather than choosing a window arbitrarily.
+
+This is optional privileged Firefox AutoConfig code, not a WebExtension
+or a remote debugger. Review [the installer](scripts/install-firefox-audio-bridge.py)
+before using it. It enables unrestricted AutoConfig, not unrestricted
+web pages or a disabled content sandbox. To install from the checkout:
 
 ```sh
 sudo python3 scripts/install-firefox-audio-bridge.py
 ```
 
-This is privileged browser-side JavaScript, not a WebExtension or a remote-debugging server. Only install trusted bridge code. The installer enables unrestricted **AutoConfig**, not unrestricted web pages or a disabled content sandbox. A fresh installation uses `firefox-autoconfig.cfg`; an existing AutoConfig filename is respected. The config repository's shared entry point loads the dictionary and autoscroll scripts separately and loads this bridge only when installed. The installer preserves that modular audio entry without adding a duplicate loader, or adds its own marked loader to other existing AutoConfig files. Re-run after a Firefox package upgrade or configuration deployment removes the installed files. No existing browser windows are closed by installation.
+Start Firefox normally at your next browser restart. Installation does not
+close any browser windows. A package upgrade or configuration deployment
+can remove the installed bridge files.
 
-The pipeline is: Firefox playback/tab events -> coalesced atomic JSON -> launcher background reader -> exact window ownership -> existing per-stream PCM waveform. The bridge writes `$XDG_RUNTIME_DIR/applicationlauncher-firefox-audio/firefox-PID.json` (directory `0700`, file `0600`), including titles of private windows. There is no browsing-history archive, URL collection, saved audio or network endpoint. The file is deleted on normal browser shutdown and ignored after process exit or expiry.
+Firefox writes a private, short-lived
+`$XDG_RUNTIME_DIR/applicationlauncher-firefox-audio/firefox-PID.json`
+containing playback ownership metadata, which can include private-window
+titles. The launcher reads it locally, checks the browser's identity and
+matches it to measured playback. There are no URLs, saved PCM samples or
+network endpoints. Stale files are ignored, and Firefox removes its file
+on normal shutdown.
 
-Focused tests:
+### Verify changes
+
+From the checkout:
 
 ```sh
 node --test tests/firefox_audio_bridge.test.cjs
@@ -639,729 +820,585 @@ uv run --no-project python -m unittest discover -s tests -p test_firefox_bridge_
 cargo test --release --bin applicationlauncher audio::
 ```
 
-`tests/firefox_bridge_integration.py` additionally runs real Firefox in a disposable installation/profile with a private null-sink PulseAudio server. Set `APPLICATIONLAUNCHER_TEST_PULSEAUDIO` to a PulseAudio executable and, if needed, `APPLICATIONLAUNCHER_TEST_PULSE_MODULES`/`LD_LIBRARY_PATH` to its private module/library directories; then run `dbus-run-session --config-file=tests/firefox-private-bus.conf -- uv run --no-project python tests/firefox_bridge_integration.py`. It never attaches to an existing browser or uses the desktop audio server. `tests/firefox_audio_test_driver.js` is fixture-only and is never installed by the real installer.
+[The Firefox integration fixture](tests/firefox_bridge_integration.py)
+runs a disposable browser/profile against a private audio server. It is
+separate from the opt-in live probe, which samples the real desktop's
+playback for a short interval without saving audio or changing playback.
 
-For explicit live verification while Firefox is playing, enable `APPLICATIONLAUNCHER_TEST_LIVE_AUDIO=1 APPLICATIONLAUNCHER_TEST_FIREFOX_BRIDGE=1` and run `cargo test --release --bin applicationlauncher live_playback_monitor_probe -- --ignored --nocapture`. This reads individual playback samples for eight seconds and the existing tracker/bridge snapshots, checks stable monitor identities and measured attribution, and then disconnects its own monitors. It does not start microphone recording, save samples or change playback. Unlike the isolated tests, this probe uses the real audio server and requires an already-running launcher daemon.
+## Architecture and project layout
 
-## Features
+Applicationlauncher separates its short-lived UI from the services that
+need to run while it is closed.
 
-- Dual-panel layout with open windows and an application panel shown together.
-- Keyboard navigation across both panels, including cross-panel selection that follows physical row alignment.
-- Independent scrolling behavior for the two panels.
-- Immediate icon tooltips in application icon mode.
-- Pinning and reordering of applications.
-- Middle-click on a window entry to launch another instance of the underlying application.
-- Right-click on a window entry to open, clone, show metadata and the process tree, or close the application.
-- Optional close-on-blur behavior.
-- Temporary border overlay highlights the activated window without appearing in the window list or history.
+```text
+KWin window feed -> applicationlauncherd -> launcher and Show Info
+                           |
+                           +-> SQLite history and workspace snapshots
+                           |
+                           +-> lifecycle worker -> verified terminal/app handoff
+```
 
-## Requirements
+| Component | Inputs and responsibility |
+| --- | --- |
+| [KWin window feed](kwin/applicationlauncher-window-feed/) | Sends window additions, changes, removals and activations, with KWin identities and properties. |
+| [Tracker and user daemon](src/tracker/) | Maintains the live list, reconciles changes, records history and snapshots, and coordinates workspace restores and the global reopen shortcut. `kdotool` handles window actions and reconciliation rather than being the primary feed. |
+| [Launcher UI](src/app/) and [popups](src/popups/) | Reads the live list and local desktop entries. Ranks results with `fuzzy-rank`, presents metadata, and asks the daemon for supported operations. |
+| [Window and metadata adapters](src/windows/) | Combine process/build evidence and the shared `program-metadata` library with window-specific context. |
+| [Lifecycle worker](src/lifecycle/) | Previews, validates and performs a confirmed restart independently of the GUI. Writes recovery recipes and reports. See [Updates](#updates-and-recovery-plans). |
+| [Audio worker](src/audio/) | Analyses playback off the UI thread and publishes levels and stream ownership, not samples. See [Playback indicators](#playback-indicators-and-firefox-integration). |
 
-- Linux
-- KDE Plasma on Wayland
-- `kdotool` available in `PATH`
-- `libpulse` (including development headers/pkg-config metadata for building), and a PulseAudio-compatible server such as `pipewire-pulse` for playback visualisation. `pactl` is used only for user-requested volume/mute changes.
+The [launcher wrapper](scripts/applicationlauncher) resolves the source
+checkout, checks the local binary pair and starts it. The
+[release matrix](scripts/build-release-matrix) builds variants and checks
+their artifacts. [Install and run](#install-and-run) puts these operations in
+order; [Release builds and diagnostics](#release-builds-and-diagnostics) explains the release profiles,
+logs and diagnostic bundles.
 
-Install Rust dependencies and build with Cargo. `kdotool` is the main external runtime dependency used for window activation, raising, and closing.
+### Window changes and rendering
 
-## Build
+The tracker exposes incremental window changes and an authoritative
+snapshot for reconnect or journal overflow. The GUI renders visible rows
+and tiles, updates changed search documents, and keeps transient spinner
+frames separate from persistent history and search ordering. Metadata
+and audio work run off the drawing path.
+
+See [Performance and verification](#performance-and-verification) and the
+[behaviour contracts](tests/optimization-contracts.json) for the
+performance design and isolated verification commands.
+
+### Terminal build freshness API
+
+The daemon's `com.terrydaktal.ApplicationLauncher` session-bus service
+exposes `com.terrydaktal.ApplicationLauncher.Freshness1` at `/Freshness`.
+
+- `GetProcessStatus(pid: u32, start_time: u64, image_dev: u64, image_ino: u64, launch_path: string) -> string`
+  returns a versioned JSON report: `current`, `outdated` or `unknown`,
+  with the requested target, observed identity, ELF build IDs and generation.
+- `ProcessStatusChanged(report: string)` publishes changed reports.
+  Consumers must match the target, pin the unique service owner, and reject
+  older generations from that owner. Generations reset on daemon restart.
+
+Calls enqueue checks or return cached reports. The background worker
+checks leased targets and sleeps when idle. Native comparisons are
+read-only and same-user. They verify process start time, executable
+device/inode and the launch target before comparing builds, without
+executing candidate files. Zero identity fields allow identity discovery.
+
+This is comparison against the installed native image, not package,
+source-tree or interpreted-code freshness. Missing or ambiguous evidence
+is `unknown`; consumers should clear daemon-derived stale markers when
+the service is lost. The terminal owns title rendering and the native
+handoff, while lifecycle policy lives in the daemon. The freshness
+interface does not initiate a restart.
+
+`cargo test --release --lib freshness::tests` checks the inspector and
+cache. The uninstalled `freshness-service` example serves the same
+implementation for isolated terminal integration tests.
+
+### Source tree
+
+```text
+applicationlauncher/
+  README.md                all end-user, operator and developer documentation
+  Cargo.toml, Cargo.lock   GUI/library/daemon build and dependency lock
+  src/
+    main.rs                launcher binary and command-line entry point
+    bin/applicationlauncherd.rs
+                           tracker, restore and lifecycle service entry point
+    app/, popups/          panels, input handling, info and confirmation UI
+    windows/, launch/     identity, installation/desktop metadata and launch mechanics
+    tracker/, lifecycle/  history, replay, restore and restart transactions
+    audio/, assets/        playback workers, icons, desktop entry and KWin rule
+  kwin/                    event feed installed in the user's KWin session
+  firefox/                 optional browser-side playback bridge
+  scripts/                 launch, verified release, diagnostics and bridge commands
+  build-support/           version stamping, variant generation and release tooling
+  examples/                isolated freshness service fixture
+  tests/                   behaviour and release verification fixtures
+  debuggability.toml       machine-readable diagnostic contract
+```
+
+### Build and integration scripts
+
+| Script | Inputs and outputs |
+| --- | --- |
+| [`scripts/applicationlauncher`](scripts/applicationlauncher) | Uses the local checkout and release pair; checks compatibility, starts the tracker, and forwards arguments to the GUI. |
+| [`scripts/build-debuggable-release`](scripts/build-debuggable-release) | Runs the verified release pipeline and archives the matching binary and symbol artifacts; `--no-build` archives an existing verified input pair. |
+| [`scripts/build-release-matrix`](scripts/build-release-matrix) | Builds and verifies observable, minimal and diagnostic variants in isolated build directories, then publishes the validated pair. |
+| [`scripts/capture-release-diagnostics.py`](scripts/capture-release-diagnostics.py) | Takes an explicit PID and private output directory and collects bounded external evidence. |
+| [`scripts/install-firefox-audio-bridge.py`](scripts/install-firefox-audio-bridge.py) | Installs the optional Firefox AutoConfig integration that publishes private playback metadata. |
+| [`build-support/`](build-support/) | Generates frozen version/provenance inputs, checks portable script runtimes, and prepares the compile-time minimal workspace. |
+| [`tests/`](tests/) | Contains isolated regressions, release acceptance checks and behaviour contracts. Opt-in live tests are separate. |
+
+## Release builds and diagnostics
+
+The normative **Stateful**, schema-version-6 contract is
+[`debuggability.toml`](debuggability.toml). This is its operator guide.
+Ordinary launches remain observable without a tracing flag. Build verification
+never restarts an existing application.
+
+### Artifacts
+
+| Artifact | Location | Evidence |
+| --- | --- | --- |
+| `release-observable` | Default `target/release/{applicationlauncher,applicationlauncherd}` | Bounded events, counters, gauges/high waters, worker states, sink health and independent diagnostic socket |
+| `release-minimal` | `target/release-profiles/release-minimal/` | Exact optimized ELF, private symbols/unwind data, immutable identity/source manifests, required recovery records and external capture; no optional in-process diagnostic runtime |
+| `diagnostic-build` | `target/release-profiles/diagnostic-build/` | Same release optimization plus explicitly gated fault hooks and contained synthetic probes |
+
+Runtime `off` in an observable artifact is **not** an erased artifact.
+`--build-info` reports the actual profile, features, lock/source hashes and
+canonical product semantics without starting the GUI, daemon or worker.
+
+Build, verify, archive and publish the normal observable pair:
 
 ```bash
 scripts/build-debuggable-release
 ```
 
-This verifies all release profiles, archives exact binaries/symbols/sources and
-publishes the observable pair without restarting existing processes. For a
-development-only compilation:
+This delegates to `scripts/build-release-matrix`, which:
+
+1. Compiles variants in `target/profile-build`, never over the active pair.
+2. Packages actual ELFs with compressed full DWARF and GNU build IDs.
+3. Rejects minimal observer symbols/strings, residual Python observer AST/bytecode,
+   altered product dependencies and ordinary-release fault hooks.
+4. Archives exact/stripped binaries, split symbols, hash-verified source inputs,
+   immutable Rust source packages, the generated lock and native `DT_NEEDED` modules.
+5. Runs private packaged-daemon and archive-only symbol-recovery trials.
+6. Compares canonical product digests and designated optimized instructions.
+7. Publishes the observable pair after its gates pass. The wrapper's build-ID
+   agreement check also guards against a partial two-file publication.
+
+Compatibility repair uses `--only release-observable`: it runs that artifact's
+gates, not a new three-profile comparison, and does not overwrite a complete
+matrix receipt. Plain Cargo builds remain useful for development but do not
+constitute matrix verification. A source change after linking refuses archival
+rather than recording a nearby but different source tree.
+
+Optimization level, LTO/codegen defaults, target CPU, allocator, panic strategy,
+renderer and product features remain unchanged.
+
+#### Erasure Mechanism
+
+`build-support/minimal_workspace.py` generates a disposable manifest using the
+authoritative product source. `cfg` and token macros erase own observers before
+Rust type checking. `lifecycle_sources.py` erases Python timing and optional
+traceback capture without removing required errors or recovery writes.
+
+Pinned Linux `log`/`tracing` observer adapters erase transitive event tokens and
+identity-only instrumentation wrappers. They are generation tools, not an
+alternative product implementation or proof by themselves: actual linked
+observer symbols/markers must be zero. Product dependency versions must remain
+identical. New dependency API usage fails compilation or verification rather
+than silently broadening this supported graph.
+
+Physically omit optional source modules and test the remaining product:
 
 ```bash
-cargo build --release
+uv run --offline --no-project --python /usr/bin/python python -I -B build-support/minimal_workspace.py --negative --test
 ```
 
-Development compilation does not substitute for release-matrix verification. See
-[`docs/DEBUGGABILITY.md`](docs/DEBUGGABILITY.md) for the stateful production
-debuggability contract and explicit CPU, latency, RSS, and size budgets.
+Safety checks, operation IDs used by product coordination, required CLI errors,
+restart plans/status, scheduling clocks and renderer behavior are not erased as
+convenience logs.
 
-Focused audio verification:
+### Runtime Controls
 
-```bash
-cargo test --release --bin applicationlauncher audio::
-APPLICATIONLAUNCHER_TEST_PULSEAUDIO=/usr/bin/pulseaudio cargo test --release --bin applicationlauncher isolated_server_stream_isolation -- --ignored --nocapture
-cargo test --release --bin applicationlauncher measured_filter_bank_throughput -- --ignored --nocapture
-```
-
-The integration test starts only its own private PulseAudio server with null outputs and a simulated microphone; it never modifies the desktop audio server or plays sound through hardware. It needs a PulseAudio executable, not just `pipewire-pulse`. An extracted package can be used with `APPLICATIONLAUNCHER_TEST_PULSE_MODULES` and its library directories in `LD_LIBRARY_PATH`. The separately opt-in `live_playback_monitor_probe` test requires `APPLICATIONLAUNCHER_TEST_LIVE_AUDIO=1`; it attaches playback-only monitors for five seconds and prints aggregate counts, not audio or window metadata.
-
-## Run
-
-```bash
-./scripts/applicationlauncher
-```
-
-The wrapper checks that the built launcher and daemon have the same source-build fingerprint, even when their version numbers are identical. It caches these checks by file identity, size and timestamps. A confirmed incompatible pair queues one background `cargo build --release --locked --bins`; Cargo rebuilds whichever targets are stale. The existing GUI can appear immediately, and running processes are replaced only after both rebuilt binaries are verified compatible. Only the launcher and daemon are restarted, never user application windows. A failed repair preserves the running processes, keeps a bounded build log at `$XDG_STATE_HOME/applicationlauncher/launcher-build.log`, and waits five minutes before automatically retrying the same failed pair. Replaced files allow an immediate retry. Diagnostic and control commands never trigger repair or restart.
-
-For compatible binaries, the wrapper compares running processes with the already-built `target/release` executables and restarts both components only when those executable files have been replaced. Source, Cargo metadata, embedded KWin files, and the local `../fuzzy-rank` dependency are checked separately; newer source alone produces a warning, not an automatic build. Run `cargo build --release --bins` explicitly to build those changes. Focused, isolated deployment regressions can be run with `uv run --no-project python -m unittest discover -s tests -p test_launcher_deployment.py`; their fake services and binaries do not touch the desktop session.
-
-Install the command as a symbolic link so the wrapper remains updated with the repository:
-
-```bash
-ln -sfn /home/lewis/Dev/applicationlauncher/scripts/applicationlauncher "$HOME/.local/bin/applicationlauncher"
-```
-
-The compiled binary can still be run directly when an automatic freshness check is not wanted:
-
-```bash
-./target/release/applicationlauncher
-```
-
-### Launcher icon
-
-`src/assets/applicationlauncher.svg` is the launch-grid logo shared by native
-windows and desktop integration. KDE Wayland resolves the main window's stable
-`applicationlauncher` app ID through `applicationlauncher.desktop`; setting native
-window icon pixels alone is not supported by this Wayland backend. Symlink
-`src/assets/applicationlauncher.desktop` into `~/.local/share/applications/` and
-the SVG into `~/.local/share/icons/hicolor/scalable/apps/`, retaining their
-filenames, then run `kbuildsycoca6`. The desktop entry uses the existing
-`applicationlauncher` command, which must be on the desktop session's PATH.
-
-All launcher-owned native windows use the same branded viewport builder, including
-Show Info, Settings, History, terminal maintenance and the border overlay. The
-unique Show Info app IDs remain unchanged to preserve exact-window focus.
-On KDE Wayland, import `src/assets/applicationlauncher.kwinrule` in System
-Settings → Window Management → Window Rules after installing the desktop entry
-and icon. This narrowly scoped rule maps only the launcher's exact app-ID family
-to that desktop entry. It changes desktop/icon attribution, not the window class,
-focus, geometry or other applications. Append it after existing rules so earlier
-user overrides keep their priority, then reconfigure KWin; application restarts
-are not required to apply the rule to already matching windows.
-
-## Settings and Data Files
-
-The launcher writes its runtime data to:
-
-- `$HOME/.config/applicationlauncher/settings.txt`
-  Stores launcher settings such as icon mode, system module visibility, icon sizes, tile size, text sizes, row sizing, and cursor behavior.
-- `$HOME/.config/applicationlauncher/window_size.txt`
-  Stores the current launcher window width and height.
-- `$HOME/.config/applicationlauncher/pinned_apps.txt`
-  Stores pinned application desktop file paths in display order.
-- `$XDG_STATE_HOME/applicationlauncher/history.sqlite3`
-  Private SQLite WAL database containing current windows, closed-window history, recovery state, up to 120 five-minute snapshots plus 120 older hourly snapshots, and named snapshots. Named snapshots remain until manually deleted; automatic snapshot retention does not prune closed-window history.
-  Each new snapshot records the saving daemon's version and source-build identity.
-  Saved sessions displays both, with the full build identity available on hover.
-  Older snapshots without this metadata show `Daemon version not recorded`;
-  upgrading or promoting a snapshot to the hourly tier does not rewrite its producer.
-- `$HOME/.config/systemd/user/applicationlauncherd.service`
-  Auto-installed tracker service with restart-on-failure behavior.
-- `$HOME/.local/bin/applicationlauncherd`
-  Symbolic link to the daemon binary beside the launcher binary.
-- `$XDG_STATE_HOME/applicationlauncher/panic-gui-latest.log` and `panic-daemon-latest.log`
-  Private Rust panic reports with release backtraces. Reports are mode `0600`.
-- `$XDG_STATE_HOME/applicationlauncher/diagnostics/`
-  Checksummed, bounded `--diagnose auto` bundles covering both GUI and daemon.
-- `$XDG_STATE_HOME/applicationlauncher/flight-recorder-gui.ring` and
-  `flight-recorder-daemon.ring`
-  Fixed-size, checksummed boundary-event rings retaining recent events across
-  ordinary process crashes without unbounded disk growth.
-- `$XDG_STATE_HOME/applicationlauncher/builds/by-build-id/`
-  Exact release binaries, stripped copies, separate symbols, and build metadata.
-  The archive keeps the newest three builds per component plus any build ID
-  still used by a running launcher or daemon.
-
-The launcher wrapper warns when the running release has no matching archived
-debug-symbol artifact. Run `scripts/build-debuggable-release` after a release
-build to retain exact symbols for post-mortem diagnosis.
-
-## Settings Window
-
-The settings UI is shown in a separate popup window rather than embedded inside the launcher.
-
-Current settings cover:
-
-- Application panel:
-  `Show System Modules`, `Icon Grid Mode`, `Icon Size`, `Tile Size`, `Show Names`, `Name Size`
-- Open window view:
-  Row height, icon size, padding, text spacing, line height, title size, path size, and whether the subtitle path is shown.
-  `Show Launcher Window` includes the launcher's main window in the window list and count.
-  It is off by default, applies immediately, and is saved across restarts. Settings and
-  Show Info windows remain excluded; session history and recovery are unchanged.
-  The daemon publishes the main launcher through a separate live-only collection:
-  it participates in incremental and full window-feed updates but never in saved
-  windows, restore inference, closed history, or mass-disappearance recovery counts.
-- General:
-  `Disable text select cursor (I-beam)`
-
-Displayed calendar dates use `DD-MM-YYYY`, including saved-session capture dates
-and Show Info activation timestamps. Times, UTC markers and relative ages remain
-unchanged, as do stored timestamps and user-supplied names or titles. Settings use
-compact 4-point grid-row gaps without shrinking the controls.
-
-## Tmux Process Information
-
-Show Info keeps tmux server properties separate from the selected terminal's
-client and active pane. The server shows its listener, running/installed build
-identity, host, sizing monitor and session/client counts. Independent dropdowns
-describe every session (including detached sessions) and every attached client.
-Server properties are merged directly into its main process fields, without a
-second "Tmux server" dropdown or repeated version/outdated rows. Tmux role,
-listener, host, snapshot time, sizing monitor state and session/client counts
-appear together, in that order, directly after **Desktop file**. The running
-version and ELF build ID are followed by the running SHA256. The installed build
-is identified by its version and ELF build ID.
-Capture errors remain visible in the same fields, and metadata from a different
-server PID/start-time/listener is not merged.
-The client process shows only the record matching its own PID and process start
-time, never a different attachment or the server's default active pane.
-Its rose-grey **Session** field shows the session name directly after **Desktop
-file**. Expand it to see the session, pane and connection details, separate from
-the process's executable and installation metadata. It starts collapsed and does
-not repeat connection fields in the main process details. Internal foreground
-build-unknown and application-outdated booleans are hidden; build evidence and
-freshness colours remain available. The four tmux/network
-socket fields replace legacy Socket, address/port and inode aliases; older records
-are normalized without confusing Unix IPC sockets with network endpoints. Frontend
-PID, versions and build evidence are omitted when that exact PID/start-time pair
-already has its own process-tree entry. Distinct remote frontends, running versus
-installed evidence, unknown fields and guest routes remain available.
-
-Detailed data comes from the installed `tmux-mosh --socket PATH clients --json`
-collector in the separate `../tmux-mosh` repository. It includes local/SSH/Mosh
-transport, frontend versions/fingerprints, attachment and reachability state,
-keyboard activity versus network packet age, TTY, dimensions, sizing policy and
-controlling client, verified Unix socket pairs, network endpoints and guest/VM
-route metadata where available. Shared listeners are not connected endpoints.
-Latest installed references remain separate from running build evidence.
-
-Collection starts only when a tmux process section is expanded, runs in the
-background once per Info capture, shares concurrent requests for the same server
-and does not expire on a rendering timer. Session/client subgroups format their
-details only when expanded. Reopen Info for a new capture. Missing helpers,
-unsupported servers, changed identities and failed queries are shown explicitly;
-unknown network state is not treated as disconnected. This path never starts a
-server or sizing monitor, changes flags, attaches/detaches clients or runs update
-or cleanup commands.
-
-## Terminal Maintenance
-
-The **Update application...** context-menu entry and standalone **Update Application**
-popup have been removed. Settings no longer includes **Terminal Maintenance** or
-**Stop idle Codex sessions...**. Their backend operations and safety checks remain
-available. Show Info now places a text-height **Update** link after a verified
-outdated `xfce4-terminal` window-owner header. Choosing **This window** confirms
-that exact window and starts its update after a fresh eligibility check, without
-another launcher confirmation. **All outdated windows** opens the existing preview
-and confirmation workflow. Current or unknown terminal builds and unrelated processes have no
-terminal-update link. Cancelling the chooser leaves Show Info open without starting any work;
-up-to-date windows are never selected for restart.
-These operations use already built/installed binaries; they do not build or upgrade packages.
-The window-list context menu starts with **Show info**, **Open window**,
-**Open new window**, **Update window** and **Clone window**, in that order,
-and uses **Close window** for closing the selected window.
-**Update window** opens the same **Update xfce4-terminal?** confirmation dialog
-as Show Info, with **This window**, **All outdated windows** and **Cancel**.
-Opening the dialog starts no update. The target is the exact window owner, not
-its foreground program, tmux client or tmux server. This is currently enabled
-only for `xfce4-terminal`; other window owners have a disabled entry. After
-confirmation, progress and errors for this window appear inline below the
-launcher's search bar; the all-windows choice opens the reviewed bulk workflow.
-Launcher navigation and search refocusing are suspended while the modal is open.
-The same fresh eligibility and outdated-build checks apply, so current windows
-are not restarted.
-Both terminal-update dialogs explain the in-place geometry preservation: tmux
-tabs reattach to their existing sessions without restarting the server or its
-applications, while supported non-tmux applications are restarted in their working
-directories. Single-window validation runs automatically after the scope choice,
-without opening the Update Terminal Windows maintenance window. Progress and any
-blocking error appear inline in the originating Show Info window; an unsupported
-terminal never falls back to the bulk review UI or to a forced restart. Older
-terminal builds can use daemon-owned replacement without a manual restart. Busy or pending
-updates cannot be retargeted or queue another update. Bulk updates still require
-reviewing the preview and confirming. Updated terminals accept the launcher's
-explicit consent without opening a second confirmation; their native context menu
-still shows the captured non-tmux restart plan. Native identity, tab, startup and
-placement checks cannot be bypassed by confirmation.
-
-### Lifecycle Ownership
-
-`applicationlauncherd` owns restart policy and transaction coordination through
-the versioned `/Lifecycle` D-Bus interface. The GUI only selects scope, obtains
-consent and displays results. Native terminal cooperation supplies accurate tab
-metadata, holds and controlled handover where supported. Without its updater/hold
-API, the daemon stages a new terminal through the normal CLI and restores placement
-and closes the exact original window through KWin. Both paths use the same
-application/session adapters and restart policy, not separate Codex detectors.
-For compatibility updates, original tmux clients and their dedicated idle shell
-ancestry are retired only after replacement attachments verify. The tmux server
-and pane applications keep running; unrelated background shell jobs block the
-update instead of being terminated by a window-close request.
-
-The compatibility preview uses read-only `ListTerminals` metadata when present.
-Without it, the daemon requires exactly one actual KWin window for that PID and
-one verifiable controlling-PTY child session. Multiple tabs without metadata,
-ambiguous shared-process windows, changed sessions and unsupported applications
-are refused before interruption, rather than guessing from a title. Previews
-record exact process/build/session identities; confirmation cannot silently select
-a different conversation. Running-current terminal builds are not restarted.
-
-Confirmed operations run in independent transient user services using the same
-daemon executable. They survive GUI closure and daemon replacement. Private,
-fsynced plans, stage journals, worker identities and results allow a new daemon
-to report the outcome; interrupted work is never blindly replayed. One shared
-cross-process lock excludes overlapping window/program/server restarts and
-session restores. Automatic snapshots wait while replacements are staged.
-
-Update in Place selects the latest installed native builds for the terminal and
-its supported applications: Fish/Bash/Zsh, Codex, htop, nvtop and tmux clients.
-Codex resumes its exact conversation and returns to the latest installed Fish.
-Tmux clients are checked for protocol compatibility before interruption and retain
-their attachment options while reconnecting to the exact surviving server/session;
-the server and pane applications are not updated or restarted by a window update.
-Selected executable paths and file identities are bound to the preview and checked
-again before interruption. Open descriptors pin both the selected images and
-original native images, including deleted builds, during handover. No executable
-copies or content hashes are made. Private plans and reports contain metadata under
-`$XDG_STATE_HOME/applicationlauncher/lifecycle/<operation-id>/`, not persistent
-binary backups. Failed updates report the selected window's actual error,
-not a generic completion message; bulk reports distinguish updated and failed
-windows. These are restart recipes,
-not snapshots of loaded libraries, process memory, unsaved shell state or scrollback.
-Individual Fish, Codex, Pi and agy updates deliberately select the latest installed
-build. Show Info offers a Pi-only update when verified build evidence says a
-restart is needed. It reopens the exact saved conversation through the verified
-Radiance launcher in the same tmux pane or restart-capable terminal tab. It
-does not install or download Pi or update the tmux server or terminal window.
-For agy, the updater verifies the selected process's exclusive conversation lock
-and local save, then resumes that exact conversation with `--conversation`, not
-`--continue`. Active child jobs and unverified or unsupported starts are refused.
-Finish any in-flight work first; unsent input and running work are not preserved.
-An agy restart preserves only its original desktop and SSH login settings,
-including absent variables, in the replacement process. Credentials are not
-copied, the login settings are not saved in the recovery file, and the result
-does not verify Google sign-in.
-
-Window updates require Codex to be idle, not child-process-free. The backend
-reads bounded turn-state events from that exact process's open main and related
-child-agent rollouts; persistent code-mode and MCP helpers do not by themselves
-block an update. Active turns, including model work with no child process, are
-refused. Activity is checked during planning, after confirmation and staging,
-and immediately before interruption. Changed process/file identities, partial
-records, missing or ambiguous activity evidence remain explanatory refusals,
-never guesses that an application is idle. This check does not signal Codex or
-poll in the GUI.
-
-For slow updates, an agent can directly enable opt-in scalar stage timing through
-the running daemon's same-user `LifecycleTiming1.ActivateUpdateTimings(seconds)`
-D-Bus API. No user command, tracing flag or restart is needed. Leases expire
-within 300 seconds. Private bounded JSONL files under
-`lifecycle/timings/` distinguish confirmation wait, recovery hashing/cache/copy,
-terminal discovery and window handover, with monotonic wall and CPU durations.
-See `docs/DEBUGGABILITY.md` for controls, retention, privacy and verified
-compile-time-minimal artifacts. Detailed timing is off until activated; normal
-launches retain the bounded observable baseline.
-
-Restarted Codex runs under an interactive Fish parent. Normal exit, failed exit
-and Ctrl+C return to Fish instead of closing the terminal tab. Its exact
-conversation, literal arguments (including argv[0]) and working directory remain
-unchanged. Window updates prepare the latest installed Fish and Codex before
-interrupting anything, retaining their original images through open descriptors
-during handover. Both selected build identities and the return-to-shell recipe
-are recorded in the private recovery metadata.
-This is shared daemon-side policy for native and compatibility window updates,
-not application detection in the terminal helper. It applies to new restarts;
-existing Codex processes launched by earlier updates are not modified in place.
-
-With a native hold, the old window stays open until replacement application identities
-verify. Without one, the daemon fully prepares a minimized, correctly placed
-replacement before stopping applications; the old terminal may then auto-close as
-its child exits. The already-placed replacement is shown while its applications
-are verified. Tmux applications keep running and reattach to their exact existing
-server/session. Failures retain recovery records and any usable windows rather
-than force-killing, guessing another conversation or replaying a restart blindly.
-A non-tmux Pi window remains unsupported because
-its complete loaded runtime/extensions build cannot yet be preserved; Pi inside
-tmux stays running. The old terminal version is not itself a reason to refuse a
-whole-window replacement. This does not introduce a persistent PTY
-server or transfer a running non-tmux process to another window.
-
-The main CopyQ window-owner process has an **Update** link regardless of build
-status. Its modal runs `systemctl --user restart app-com.github.hluk.copyq@autostart.service`
-only after **Restart CopyQ** is clicked. This restarts the installed application;
-it does not build or install anything. Cancellation has no effect. The bounded
-background restart reports success or errors, refuses a changed process identity,
-and cannot queue duplicate restarts across information windows.
-
-Verified outdated **Fish** and **Codex** process headers have their own **Update**
-links. The confirmation restarts only that exact PID/start-time identity using
-its latest installed binary, in the same terminal tab or tmux pane. The terminal,
-tmux server and other panes stay running. The preview checks only that program,
-not every session on the server. Codex resumes its exact conversation; Fish must
-be idle, with no foreground application or background jobs. Missing terminal
-handoff support, changed process identities and ambiguous conversations block
-the restart rather than targeting another process. Clicking **Update ... only**
-confirms the preview directly, without an additional checkbox. Closing the dialog
-does not start work or cancel an already confirmed operation.
-The Show Info panel renders each update modal once per frame, including in its
-standalone root window, without duplicating input handling. Opening the dialog,
-Escape and default Enter never confirm an update.
-Successful Fish, Codex and tmux-client updates close their confirmation dialog
-and refresh the same Show Info window once, without reopening or resizing it.
-The previous document stays visible while the replacement process tree is
-captured, preserving scroll position. Unchanged process metadata is reused; the
-updated process is re-inspected and turns green only when its running build is
-verified against disk. An expanded dropdown transfers to an unambiguous replacement
-process. Failures retain the dialog and recovery details. Dismissing progress does
-not cancel a confirmed restart; its eventual refresh does not steal focus, and a
-closed Info window is never reopened automatically. Interactive shells retain
-native executable freshness even though the shared resolver classifies them as
-potential script runtimes. These links do not build, install or download anything.
-
-Verified outdated local **tmux clients** have an **Update client** link. Its
-confirmation reconnects only that exact client in the same held terminal tab,
-using the latest installed tmux. The original server, sessions, pane applications
-and other clients keep running; pane programs need no restart recipe. The preview
-checks the new binary's protocol compatibility and preserves read-only access.
-Server PID/start time, socket inode, session ID/creation time, client identity and
-installed image are revalidated before detaching, with automatic server creation
-disabled. Unsafe `exit-unattached`/`destroy-unattached` settings, control-mode,
-independent-active-pane clients and unrelated shell jobs refuse the update; no
-options are silently changed. Dedicated Fish/Bash launchers retain their running
-shell image and return to a prompt when tmux detaches, but lose shell-local state.
-Failures retain the reconnection recipe and do not restart the server or panes.
-
-Program/server restart APIs require a fresh preview, an eligible action and explicit
-confirmation. Codex resumes its exact observed main session ID with supported launch
-and permission options. Open child-agent logs are excluded only when their parent
-metadata forms a verified chain back to that main conversation. Conflicting roots,
-unknown lineage, unreadable metadata or unsupported options are refused, never
-replaced with `--last`. Pi's Radiance launcher is supported separately: a verified
-launcher, same-user PID/start-bound activity marker and unique matching project
-session header identify its exact session file, including verified history
-migration identities. The older Bash launcher is verified by its sealed source;
-the Python launcher requires the installed interpreter and startup profile, its
-private PID/start-bound connection receipt and the live port lock it holds.
-Restarts replay only supported launcher options, reuse the
-backend without installing anything, and never select `--session last`. Only the
-launcher's verified loopback SSH tunnel is treated as an owned helper. The Python
-supervisor owns the tunnel directly and refuses intermediate authentication jobs.
-The older connection supervisor may retain one Bash wrapper for a backgrounded `ssh()`
-function, but only with the worker's same sealed launcher image, arguments,
-process group, terminal and directory, and exactly the expected SSH child. Every
-link is revalidated and included in graceful-exit waiting; arbitrary wrappers,
-active tools and unrelated shell jobs still block a restart. After confirmation Pi is
-stopped gracefully and its launcher/tunnel must exit before its pane is recreated.
-The restored Pi must match the captured session, installed launcher/entry point and
-Node image, not merely have the same process title.
-Native tab replacement requires the new xfce4-terminal
-`PrepareTabRestart`, `CommitTabRestart`, `CancelTabRestart` and `GetTabRestartStatus`
-methods. Update older terminal windows first. The terminal retains its existing
-window and tab UUIDs and placement while its child is replaced; unrelated terminal
-windows and tmux panes are not restarted. Shell state in the replaced tab/pane is
-not preserved. Fish with foreground/background jobs cannot be restarted alone.
-
-Whole-server replacement captures all sessions, windows, pane layouts, directories,
-supported program recipes and terminal-client bindings. Every local client must map to
-a restart-capable xfce4-terminal tab. A failed client handoff check names its
-session and client PID; update that terminal window first, then refresh the
-server preview. Grouped sessions, linked windows, unsupported
-programs, unrelated shell jobs and more than 128 panes are refused before shutdown.
-Prepared tabs remain open as the old server exits. The new server recreates the
-sessions and layouts, clients reattach in their original tabs, and startup gates
-release the programs only after the client/session bindings are checked. The
-final program binary, working directory and exact Codex/Pi session are verified.
-Application verification visits all recreated panes under shared startup deadlines;
-one slow Pi does not prevent other panes being verified or add another serial
-120-second wait for every Pi. Codex/Pi launchers record their exit status before
-returning to Fish, so an exited launcher is reported without consuming that timeout.
-Pi restoration verifies the local process and exact conversation independently
-of backend availability or whether the restored application has started tools.
-The stricter idle/job checks still apply before interrupting the original program.
-
-After confirmation, the dialog becomes a progress/status view rather than keeping
-the restart prompt. The final result separately reports server replacement,
-reattached local tabs and each application as restored or needing attention, with
-failed applications listed first. If the new server and bindings are valid, an
-application restore failure completes the server update with warnings; it does
-not stop verification of other panes, terminate working sessions or repeat the
-server restart. A server/startup/topology/handoff failure still fails the operation.
-The result has only Close (or read-only Refresh status after a connection error),
-not another restart button. Recover only affected applications using the saved
-exact-session plan. Results and progress survive GUI/daemon replacement in private
-`restore-status.json` and `result.json` files, with per-pane outcomes in the journal.
-
-Scrollback, shell-local variables and runtime-only tmux options are not preserved.
-The original server's global colour preferences (`NO_COLOR`, `FORCE_COLOR`,
-`CLICOLOR`, `CLICOLOR_FORCE` and `COLORTERM`) are captured separately. Replacement
-startup uses those values, including their absence, rather than inheriting colour
-overrides from the updater's command environment. Other environment values are
-not copied into this colour snapshot, and intentional no-colour preferences remain
-respected.
-
-Before interrupting any application, the updater rehearses the full replacement
-on a short private socket using the installed tmux binary and startup configuration.
-All application gates stay closed, and the private server is stopped afterward.
-A failed rehearsal leaves the original server and its applications running.
-Process and terminal identities are checked again after this startup check.
-If the real replacement exits unexpectedly during its first startup, it can be
-retried at most three times, and only while its listener is provably unused and
-no application gate has opened. An existing listener is never adopted or killed.
-Once started, subsequent commands are pinned to that server with auto-start
-disabled. A lost shutdown acknowledgement does not prevent restoration when the
-old server's exact process identity has exited. Uncommitted native-tab holds are
-released even after a post-shutdown failure, rather than leaving input disabled
-until the terminal's timeout expires.
-
-Attached tmux clients with verified same-user `mosh-server` ancestry are listed
-separately in the preview and do not require a local terminal handoff. Confirming
-the server update authorizes disconnecting these clients when the old server
-shuts down. Their sessions and supported programs are still recreated, but remote
-clients are not reattached automatically; reconnect manually afterward. No mosh
-process is directly killed and preview never disconnects a client. The captured
-client PID/start/build, parent chain and complete attached-client list are checked
-again before shutdown. Missing, changed or ambiguous ancestry, unknown remote
-transports and unmapped local clients still block the update.
-
-A verified outdated **tmux-server** header in Show Info has its own inline **Update**
-link. Its modal offers only **Update server and restart all sessions**, not a
-terminal-window or single-pane update. The read-only preview lists every session,
-including detached sessions, and its pane applications/directories and replacement
-binary. Confirmation requires accepting interruption explicitly. The server PID,
-start ticks and socket must match the captured header before confirmation can be
-enabled; an old daemon without structured scope metadata cannot enable it. The
-saved plan is revalidated again before execution, and existing terminal windows
-and tabs are retained. Codex, verified Pi launchers, idle fish/bash/zsh, htop and
-nvtop have restart recipes. Unsupported applications, unverified/unmapped clients
-and unsafe shell jobs block the entire update before sessions are stopped.
-
-Daemon-owned, fsynced recovery plans are kept at
-`~/.local/state/applicationlauncher/application-updates/<operation>/restart-plan.json`
-in private directories until manually deleted. Operation reports include the path.
-Server restarts also retain a private, fsynced `restart-events.jsonl` alongside
-the plan, recording startup attempts, the replacement process identity, rebuilt
-pane/gate mappings, client reattachment, application release and the failing stage.
-Commands are identified by verb; captured command lines and environment values
-are not copied into this progress journal.
-These are restart recipes, not a promise to recover unsaved program memory, and
-are separate from F9 session snapshots. Changed identities and expired previews
-are refused, jobs are serialized with restores and terminal maintenance, and
-confirmed work continues if the GUI closes. Failures after shutdown are reported
-as failures with the retained backup, never as successful updates or automatic
-force-kills. No scanning or restart worker runs during ordinary window listing.
-
-The retained idle-Codex helper sends one `SIGINT` to each verified local idle Codex
-process, after checking terminal titles for spinners/attention and rechecking process
-identity and foreground ownership. It does not signal terminals, shells or process
-groups, force-kill or automatically retry. Unsupported, busy or ambiguous sessions
-are skipped. SIGINT is not a literal TUI Ctrl+C keypress; the final title-read/signal
-boundary cannot be atomic with Codex starting a new turn. Nothing invokes this helper
-from the settings page.
-
-The terminal-maintenance client uses the native mechanics path when the running
-terminal advertises both update status and safe window holds. It requests
-`UpdateInPlaceWithConsent(window_uuid, true)` when available, otherwise the older
-`UpdateInPlace` request. Without those capabilities it uses the daemon-owned
-compatibility path described above, not a manual-restart requirement. The terminal's
-own Update in Place menu also selects that shared compatibility backend when the
-old process lacks safe window holds. Its existing helper still handles confirmation
-and status; a separate replacement service avoids taking over that helper's identity.
-The exact native launch target, window, tabs and application/session scope must
-match before staging. Both
-transports use the same lifecycle coordinator and application adapters; the GUI
-does not implement restart policy. The GUI can be closed, and confirmed workers
-survive a daemon restart with their private recovery records intact.
-Window mapping uses the terminal PID and lifetime UUID; identical captions in
-one shared process are refused rather than guessed. There is no maintenance scan
-during ordinary listing. Existing sessions, snapshots and named backups remain.
-
-Isolated adapter and popup checks:
-
-```bash
-cargo test --lib terminal_upgrade
-cargo test --bin applicationlauncher app::terminal_maintenance
-UV_CACHE_DIR=/data/.cache/uv uv run --no-project --python /usr/bin/python3 python3 -m unittest discover -s tests -p test_application_updates.py -v
-UV_CACHE_DIR=/data/.cache/uv uv run --no-project --python /usr/bin/python3 python3 -m unittest discover -s tests -p test_lifecycle_windows.py -v
-UV_CACHE_DIR=/data/.cache/uv uv run --no-project --python /usr/bin/python3 python3 tests/application_update_native.py --wayland ~/repos/xfce4-terminal/build/terminal/xfce4-terminal
-```
-
-## Keyboard and Mouse Behavior
-
-- `Up` / `Down`
-  Move through the active panel. In app icon mode, movement follows the rendered grid layout.
-- `Left` / `Right`
-  Move within the app icon grid or switch between the windows and application panels when crossing the first or last column edge.
-- `Enter`
-  Activates the selected window or launches the selected application.
-- `Escape`
-  Closes the launcher, or closes popup windows when they are focused.
-- `F5`
-  Refreshes the open windows or application data, depending on context.
-- `F10`
-  Opens the settings popup window.
-- `F9`
-  Opens the separate Window History and Sessions popup.
-- `Ctrl+Shift+T`
-  Globally reopens the newest recently closed window, except while Chrome, Chromium, or Firefox is active.
-- Mouse:
-  Hover highlighting is separate from keyboard selection. Window entries and app tiles support click and context actions across the full entry area.
-
-## Command Line Interface
-
-The binary currently exposes this CLI surface:
+Observable startup controls:
 
 ```text
-NAME
-    applicationlauncher - A sleek application launcher for KDE Wayland in Rust
-
-SYNOPSIS
-    applicationlauncher [OPTIONS]
-
-DESCRIPTION
-    applicationlauncher is a fast, visually stunning GUI application launcher
-    designed for KDE Plasma Wayland. It queries the list of all open window
-    objects using kdotool, allows searching them via a fuzzy-matching interface,
-    and switches focus to the selected window.
-
-OPTIONS
-    -h, --help
-        Print this help information and exit.
-
-    --close-on-blur
-        Close the launcher window automatically when it loses focus.
-
-    --theme <THEME>
-        Force a specific icon theme (default: automatically detected).
-
-    --diagnose auto [--perf] [--core]
-        Capture repeated stacks, /proc state, semantic state, journals, loaded
-        modules, and checksums from the running GUI and daemon. Perf and full
-        cores are explicit activated-only additions.
-
-    replay <RING_OR_BUNDLE>
-        Replay the persisted typed boundary events from a flight-recorder ring
-        or diagnostic bundle.
-
-    debug-doctor
-        Verify symbolization, diagnostic attachment, tools, private output, and
-        bounded recorder behavior.
-
-OPERATION
-    When launched, the application retrieves a list of all open windows using
-    kdotool and installed desktop applications from the local system. It renders
-    a frameless GUI window containing a search input, a main window list, and an
-    application side panel. As you type, both lists are filtered using a fuzzy
-    matcher.
-
-    If `APPLICATIONLAUNCHER_FIELD_RANK_MODEL` is set, or if
-    `$XDG_STATE_HOME/applicationlauncher/field-rank-model.json` exists, the
-    launcher loads a version-checked `fuzzy-rank::fields::FieldRankModel` and
-    reranks only the leading 256 metadata matches. Without a valid active model,
-    the deterministic fuzzy-rank ordering is unchanged.
-
-    Keyboard Navigation:
-        - Up/Down Arrows: Move selected window.
-        - Enter: Activate selected window.
-        - Escape: Close launcher.
-        - F5: Refresh list.
-        - F10: Open launcher settings.
-
-EXAMPLES
-    applicationlauncher
-        Launch the application launcher.
-
-    applicationlauncher --diagnose auto
-        Capture both running components without replacing or restarting them.
-
-    applicationlauncher replay ~/.local/state/applicationlauncher/diagnostics/capture-...
-        Replay typed boundary events from a captured incident and print the
-        deterministic state summary as JSON.
-
-FILES
-    $HOME/.config/applicationlauncher/window_size.txt
-        Stores the persisted width and height of the launcher window.
-
-    $HOME/.config/applicationlauncher/pinned_apps.txt
-        Stores absolute paths of pinned desktop applications.
-
-    $HOME/.config/applicationlauncher/settings.txt
-        Stores persisted launcher settings.
-
-PATHS
-    /usr/share/icons
-        System icon themes.
-    /usr/share/pixmaps
-        Legacy system application icons.
-
-SECURITY NOTES
-    Wayland isolates windows from querying each other directly. This tool relies on
-    kdotool, which utilizes internal KWin D-Bus scripting interfaces to securely
-    interact with KWin.
-
-    Fault injection is disabled unless both
-    APPLICATIONLAUNCHER_ALLOW_FAULT_INJECTION=1 and
-    APPLICATIONLAUNCHER_FAULT_INJECTION are set. It is intended only for
-    contained tests and diagnosis.
-
-EXIT STATUS
-    0   Success.
-    1   Failure (e.g., kdotool not found or D-Bus communication failed).
-
-AUTHORS
-    Terrydaktal <9lewis9@gmail.com>
+APPLICATIONLAUNCHER_DIAGNOSTICS=off
+APPLICATIONLAUNCHER_DIAGNOSTIC_CATEGORIES=baseline,stderr,update-timings
 ```
 
-## Session Restore Limits
+The default is observable. Legacy runtime `minimal` aliases `off`. An explicitly
+empty category allow-list disables all optional categories. Disabled macros do
+not evaluate fields or log arguments. Baseline-disabled startup creates no
+recorder writer; the independent same-user control socket remains available.
 
-Browser windows are restored as application windows in the first release; exact tabs and URLs require browser-native session restore or a future browser extension. File-manager paths and terminal working directories are restored when reliable metadata is available. Failed or ambiguous items are reported rather than replaying unsafe commands.
+`baseline` covers state, counters, gauges and workers; `stderr` covers optional
+log macros; `update-timings` permits, but does not activate, detailed update
+tracing. Fault hooks exist only in `diagnostic-build`.
 
-Restored applications run in independent user systemd scopes, with environment
-expansion disabled so literal arguments such as tmux session IDs (`$6`) arrive
-unchanged. Surviving tmux sessions are reattached with their saved server/session
-identity, without restarting their existing Codex program or detaching other
-clients. Plasma activity membership and skip-switcher state qualify an otherwise
-verified layout as `Adjusted` only when the actual state differs; merely recording
-these fields does not prevent an `Exact` result.
+For a slow update, an agent can directly invoke the running daemon's same-user
+D-Bus API `LifecycleTiming1.ActivateUpdateTimings(seconds)` on `/LifecycleTiming`.
+The user need not run a command or restart the daemon. There is no
+`--trace-updates` flag. Leases last at most 300 seconds; zero stops new leases,
+and existing workers retain their original deadline.
 
-The harmless argv regression uses only a short-lived `printf` scope, not a
-terminal or session restore:
+Only new window-update jobs receive a private lease. JSONL spans distinguish
+confirmation, planning, recovery-metadata publication, discovery, staging,
+replacement, verification and recovery. Neither native nor compatibility updates
+copy or hash executables. Older captures can contain hash/copy stages from the
+removed recovery-image cache. Monotonic wall and process CPU times
+are separate. Nested spans are inclusive, not additive; a missing end means
+incomplete evidence, not success. IPC duration does not claim remote CPU attribution.
+
+Files live under
+`$XDG_STATE_HOME/applicationlauncher/lifecycle/timings/OPERATION.jsonl`, readable
+without the UI or daemon executor. They are not automatically included in normal
+capture bundles; retain the matching file alongside a bundle.
+
+Required private restart plans, status and results remain in every build profile.
+Running application images are held by open descriptors during handover, even if
+unlinked; file/process/session identities and structured restart scope are checked
+without content hashing. These records are not persistent executable backups:
+once all descriptor holders and processes exit, an unlinked image cannot be
+recovered from the plan alone. Existing recovery-image caches are left untouched.
+
+Window updates stop the foreground application, not its dedicated return-shell
+ancestry. The coordinator checks those shells for identity changes or new jobs
+before handing over to the verified replacement. Native interrupted recovery
+keeps the original tab held open through delayed child exit and restores input
+when the pending update ends. This last safeguard requires a terminal containing
+the recovery-hold fix; it cannot retrofit older running native terminal code.
+Freshness compares retained restarted images with a verified published
+installation rather than treating their old build path as the current version.
+
+#### Show Info Presence Checks
+
+Process fields remain captured metadata, not periodically refetched discovery.
+The `window-process-presence` worker reads only captured `/proc/PID/stat` entries
+to remove proven exits, zombies or reused PIDs. At most one check per info window
+is pending, with a one-second interval, 512-process/8-KiB-stat limits and a
+500-ms collection budget. No process-directory scan, executable hashing, version
+execution or package query occurs in this path. Unknown reads retain the entry;
+a lost worker retains metadata and retries after the interval, while a late reply
+cannot prune a newer capture. Surviving process IDs, cached metadata and dropdown
+state are not reset. Reopen the panel to capture new processes.
+
+Recognised image-loader branches are hidden, not terminated. The per-window
+checkbox exposes their captured live entries and count; generic sandboxes and
+important process/ancestor paths are never hidden by name alone. The notice
+states the capture/removal policy. Observable builds use the existing bounded
+worker registry; minimal builds erase that registry and worker-state strings,
+not the required presence behavior. Regression coverage lives in
+`src/windows/process_tree/{helper_tests,presence}.rs`,
+`src/app/popups/refresh_tests.rs` and `src/popups.rs`.
+
+### Capture
+
+The agent can collect ordinary observable evidence directly:
 
 ```bash
-cargo test --release --lib independent_scope_preserves_literal_tmux_ids_and_shell_arguments -- --ignored
+applicationlauncher --diagnose auto
 ```
 
-## Resource Optimizations
+The collector discovers private same-user PID sockets independently of GUI
+repaints and the daemon D-Bus executor. It collects build/process identity,
+best-effort semantic state, bounded `/proc` data, repeated stacks, relevant
+journals and checksums. Exact-peer-PID debugger authorization expires after 60
+seconds and is explicitly revoked. `--perf` and `--core` request additional
+sensitive evidence explicitly.
 
-### Terminal Freshness API
+Minimal has no in-process diagnostic endpoint. Its external helper needs no
+application flag:
 
-The existing `com.terrydaktal.ApplicationLauncher` session-bus service exposes
-`com.terrydaktal.ApplicationLauncher.Freshness1` at `/Freshness`:
+```bash
+uv run --offline --no-project --python /usr/bin/python python -I -B scripts/capture-release-diagnostics.py --pid PID --output PRIVATE_DIRECTORY
+```
 
-- `GetProcessStatus(pid: u32, start_time: u64, image_dev: u64, image_ino: u64, launch_path: string) -> string` returns a schema-versioned JSON report with `current`, `outdated` or `unknown` status, the exact requested target, the observed process identity, ELF build IDs and a report generation.
-- `ProcessStatusChanged(report: string)` publishes changed reports. Consumers must pin the service's unique owner, match the target and reject older generations; generations restart when the daemon restarts.
+Add `--stacks` for debugger attachment, or use `--executable ARCHIVED_ELF --core
+CORE` for post-exit stacks. Failed/unavailable sources are reported without
+discarding other evidence. PID/start/boot identity is checked before and after.
+No environments or open-file contents are collected. GDB disables auto-loading,
+debuginfod, locals and frame arguments; it never executes target methods.
 
-Requests only enqueue work or return cached reports. One background worker checks
-leased targets every two seconds and sleeps when idle. Clients renew within 60
-seconds (xfce4-terminal uses 20 seconds); at most 512 targets and bounded identity
-caches are retained. Inspection is read-only, same-user and native ELF only. It
-pins PID start time and executable device/inode, verifies launch aliases before
-following retargets, rechecks process/file identity after reads, and never executes
-candidate binaries, scripts or version commands. Zero identity fields allow the
-caller to request discovery, as used by the terminal for its own process.
+Same-UID sibling ptrace can be refused by Yama, especially for minimal without
+debugger authorization. Passive evidence remains available; a parent-debugger
+fixture does not prove arbitrary live attachment permission. Cores can contain
+private memory. OOM/SIGKILL may leave no core or semantic tail.
 
-This is comparison with the current local launch target, not source-tree freshness,
-package updates, interpreted code freshness or private-library component status.
-Missing/unsupported/ambiguous evidence is `unknown`; consumers must not retain a
-daemon-derived stale marker after service loss. GUI Show Info's richer metadata
-remains separate but uses the same native-build equality policy. The terminal
-continues to own title rendering, Update in Place and its independent replacement
-validation; this service does not own or initiate those operations.
+Build archives default to
+`$XDG_STATE_HOME/applicationlauncher/builds/by-build-id/ELF_BUILD_ID/`.
+Three builds/component plus running and published-profile IDs and their source
+archives are retained.
+Automatic capture retains at most eight directories; completed captures older
+than seven days expire on collection. Unfinished evidence is preserved and can
+refuse new collection when the budget fills. Explicit external-helper output
+is caller-managed. Required recovery plans/progress/results are never pruned.
 
-`cargo test --release --lib freshness::tests` checks the inspector and cache. The
-uninstalled `cargo build --release --example freshness-service` example serves the
-same implementation for xfce4-terminal's isolated cross-repository integration
-tests; its stdin lifetime and `READY` output are test orchestration, not additions
-to the production daemon's CLI.
+### Budgets
 
-The implemented [twelve-step optimization plan](docs/OPTIMIZATIONS.md) documents
-cache invalidation, worker/queue bounds, compatibility fallbacks and safe release
-verification commands. Its [regression inventory](tests/optimization-contracts.json)
-links each step to the tests protecting its behavior.
+| Facility | Bound |
+| --- | --- |
+| Events | 512 events, 1000 admitted/second/process; contention drops rather than blocks |
+| Persistent evidence | 512 checksummed 4 KiB slots/component; nonblocking queue 64; 64 MiB logical writes/recorder lifetime |
+| Fields / boundary payload | 96 UTF-8 bytes / 2 KiB |
+| Workers / semantic snapshot | 64 workers / 1 MiB; unavailable locks explicitly reported |
+| Ordinary capture | 32 MiB, 45 seconds; explicit full cores are separate sensitive requests |
+| External helper | 32 MiB, 45 seconds plus command-termination grace; 1 MiB/command, 128 threads |
+| Update tracing | 300 seconds, 256 rows, 1 KiB/row, 128 KiB/file, depth eight |
+| Timing retention | 64 files / 8 MiB; no-wait allocation, active-file locks, 128-entry scan |
+| Runtime / symbols | 64 MiB stripped / 512 MiB exact or separate-symbol file |
+
+Loss/overwrite counters and persistent sink health/first errno expose recorder
+degradation. Sink failure cannot change restart policy or replace the original
+product exception. The ring is optional evidence, not a durable audit trail.
+No events belong in fuzzy-rank candidate loops, tile/row layout, spinner frames
+or audio samples. Frame/wheel detail is capture-activated only.
+
+Detailed update timing is admitted to distinguish delays combined by existing
+recovery journals, not as an always-on profiler. Tests enforce disabled-boundary
+p99 under 2 microseconds, activated-boundary p99 under 1 millisecond,
+initialization p99 under 5 milliseconds and incremental Python allocation under
+1 MiB. Only fixed scalar labels are captured, not titles, prompts, argv, user
+paths or exception payloads. Demote it when equivalent cheaper evidence exists,
+privacy needs change or measured budgets fail.
+
+### Lifecycle Restoration Results
+
+Tmux recovery evidence is required product state, not optional instrumentation.
+Private application-update directories retain `restart-plan.json`,
+`restart-events.jsonl`, `restore-status.json`, per-pane exit receipts and
+`result.json` in both observable and minimal artifacts. Progress/results are
+atomically replaced and bounded by the existing 2 MiB metadata limit and
+128-pane scope limit. Recovery directories remain until manually removed.
+
+The status record separates verified server replacement and local client
+reattachment from each application's pending/restored/failed outcome. The
+journal identifies the session, rebuilt pane and final verification reason;
+exit receipts retain launcher status without recording terminal output.
+Shared verification deadlines avoid serial waits for each Pi. A missing result
+from an exited worker is still a failure, while a verified running server with
+individual application failures completes with explicit warnings. Working
+sessions are not automatically restarted as recovery.
+
+These files include application names and working-directory/session metadata
+already required by the private recovery plan. They do not add conversation
+text, raw process environments, credentials or captured terminal payloads.
+
+### Assurance And Limits
+
+Run ordinary Rust/Python tests, diagnostic-build integration tests, negative
+minimal compilation and the release matrix. Exact ELF proof and acceptance
+receipts live in `target/release-profiles/`; failures retain logs/trial records.
+
+`tests/verify_release_diagnosis.py` uses a private bus without activation
+directories, private HOME/XDG state, stubbed desktop commands and no inherited
+display or credentials. It exercises typed malformed-request errors, healthy
+idle/startup controls, passive capture and independent snapshots. GDB stops a
+private fixture before product initialization and recovers its source frame
+after exit using archived stripped ELF, split symbols, source and native modules.
+This proves retrieval, **not** real crash causal localization.
+`tests/production_diagnostics.rs` separately tests contained diagnostic-only
+panic/native crash and capture while the main thread is blocked.
+
+Residual coverage is explicit: historical whole-GUI non-inferiority, real GPU
+fault capture, heap-leak localization and arbitrary minimal sibling-debugger
+permission are not certified. Optimized-code identity covers named search,
+projection and build-comparison functions, not every GUI instruction.
+Private-daemon/startup and Python-boundary measurements do not establish every
+whole-GUI CPU/RSS/p99 budget. Link/load-time native modules are archived; later
+GPU-driver loads and device memory require incident-specific evidence. No
+deterministic OS/GPU/thread replay or complete named-lock ownership is claimed.
+
+## Performance and verification
+
+Implemented without changing search ranking, visible animation cadence, window
+ordering rules, restoration policy, snapshot retention, or release compiler flags.
+
+1. **Reuse tmux identities and per-poll process reads.** Validate client inode,
+   start time and executable before reusing its socket. Query live titles every
+   poll; resolve each shared pane once. Process scratch data expires every poll.
+2. **Virtualize window rows and application tiles.** Allocate the entire scroll
+   extent but render only visible rows plus one overscan row. Retain global item
+   indexes, stable widget IDs, selection scrolling and cross-pane navigation.
+3. **Cache default window ordering.** Reuse the sorted row model across frames.
+   Invalidate on real identity/grouping/sort changes and activation changes;
+   patch spinner frames in place without sorting.
+4. **Separate transient title frames from metadata changes.** Spinner/attention
+   frames reuse verified window metadata for at most 500 ms. Audio attribution
+   still refreshes for ownership changes or explicit stream-title matches.
+5. **Prepare search documents incrementally.** Prepare only dirty/new windows;
+   reuse unchanged document allocations. Empty-query startup does not eagerly
+   prepare documents. Removed windows are pruned from the dirty set.
+6. **Send bounded incremental tracker updates.** GetWindowChanges returns the
+   latest changed records and removal IDs in one RPC. A daemon restart or journal
+   overflow requests an authoritative resynchronization. Legacy daemons retain
+   the GetStatus/GetWindows fallback. An inactive GUI backlog exceeding 4096
+   events is replaced by one authoritative snapshot, not historical removals.
+7. **Separate visual updates from durable database changes.** Ignore spinner and
+   blinking attention frames for persistence. Patch only changed/deleted records
+   transactionally; retain newer dirty revisions arriving during I/O. Restore
+   metadata reuse also expires at 500 ms, independently of title frames.
+8. **Refresh history by generation.** Reuse its tracker connection and fetch
+   history/snapshots only when their generation or daemon run changes. Record the
+   generation read before fetching, so concurrent changes trigger another read.
+   Both history and session tabs continue refreshing while open.
+9. **Cache desktop-entry parsing.** Key parsed data by inode, size, nanosecond
+   modification/change times and locale. Enumerate paths every scan, reevaluate
+   TryExec and desktop visibility, and resolve each icon name once per scan.
+   Negative icon lookups never persist between scans.
+10. **Map highlight offsets once.** Build one Unicode byte-offset table per
+    rendered search string instead of repeatedly scanning prefixes. Preserve all
+    occurrences, exact-over-typo precedence and focus on the winning match.
+11. **Write settings off the UI thread.** A named worker coalesces the latest
+    settings, pins and size values in a three-path queue. It keeps the existing
+    atomic-write/fsync behavior; normal GUI exit drains queued writes after the
+    event loop has stopped. Worker and I/O failures remain visible as errors.
+12. **Collect subprocess output with readiness notifications.** On Linux, poll
+    stdout/stderr and pidfd in the calling worker instead of creating two reader
+    threads and polling child exit every 10 ms. Retain a bounded compatibility
+    fallback, four-MiB captures per pipe, deadline checks and private-group cleanup
+    before reaping. Application launches still use independent scopes.
+
+### Verify performance contracts
+
+The scoped behavior inventory is [optimization-contracts.json](tests/optimization-contracts.json).
+Native regression tests check work counts, layout/IDs, Unicode mapping, journal
+overflow/reconnect, in-flight writes, file freshness and bounded worker queues.
+These prove work reduction and preservation of the specified contracts, not a
+particular live desktop CPU percentage or FPS improvement.
+
+```sh
+cargo fmt --check
+cargo check --offline
+cargo test --offline --release
+cargo test --offline --release --lib private_server_live_titles_preserve_spinners_and_escape_record_controls -- --ignored
+dbus-run-session -- env APPLICATIONLAUNCHER_TEST_PRIVATE_BUS=1 cargo test --offline --release --lib private_bus_incremental_feed_and_legacy_fallback_preserve_end_state -- --ignored
+python -m unittest discover -s tests -p test_firefox_bridge_install.py
+cargo build --offline --release --bins
+```
+
+The opt-in tests above own an isolated tmux server and a private D-Bus session;
+they do not restore, close or inject input into the user's windows. Live GPU,
+desktop activation, audio capture and terminal-maintenance tests remain separate
+environment-dependent checks. Do not run all ignored tests against a live desktop.
+
+## Build versioning
+
+### Layout
+
+```text
+APP-VERSION                         tracked manual epoch: 0.HISTORY_GENERATION
+build-support/
+  app_version.py                    commit count, locked counter and frozen metadata
+  app_version.rs                    Cargo build-script adapter
+  app_version_runtime.rs            early, headless --version/-V handler
+  AppVersion.cmake                  CMake executable integration
+  stamp_bundle.cjs                   Node/Electron/web bundle build stamp
+  build_go.py                        Go linker-version build entry point
+  app_backend.py                     Python wheel/sdist/editable build adapter
+  python_runtime.py                  template for the packaged version reader
+  AppVersion.gradle.kts              Android variant/default versionName adapter
+  AppVersionTask.gradle.kts           cached configuration preview + build reservation
+  app-version.json                   optional generated-state location override
+.app-version/                       ignored, machine-local counter database and lock
+```
+
+Applicationlauncher uses the Cargo adapter. The following also records the
+shared contract for the other build systems supported by the vendored tools.
+These files are maintained in the `version` repository and vendored into consuming
+repositories. Copies require no sibling checkout or network access. Python 3.11+
+and Git are build dependencies only; built native applications do not invoke them.
+
+### Version Fields
+
+The executable version is `0.HISTORY_GENERATION.COMMIT_COUNT-BUILD_COUNT`:
+
+- `0` is reserved, not an upstream rebase counter.
+- `HISTORY_GENERATION` starts at zero. Change `APP-VERSION` manually only after an
+  intentional whole-history reconstruction, not an amend or a small fixup pass.
+- `COMMIT_COUNT` is `git rev-list --count HEAD`, including all reachable commits.
+  It is the actual current count, not the anticipated next commit or remote count.
+  An initialized Git branch with no commits has count zero and the explicit source
+  identity `unborn`; the first commit starts its own counter at zero.
+- `BUILD_COUNT` starts at zero for each full Git commit and build component. It
+  advances across debug/release profiles and output directories in this checkout.
+  Amendments start a new full-SHA counter even if the commit count stays unchanged.
+  Dirty edits and manual epoch changes do not reset an existing commit's counter.
+
+This is a custom display scheme, not SemVer compatibility promises. Dependency,
+ABI, Python distribution and Android numeric installation versions remain separate.
+Generation zero is the explicit initial baseline; no historical rewrites are guessed.
+
+### Build Pipeline
+
+1. The native build adapter reads the tracked `APP-VERSION` and complete Git history.
+2. `app_version.py` locks `.app-version/counter.lock`, reserves the next number for
+   the full commit and component, then atomically persists the incremented state.
+3. It freezes that reservation into generated compiler inputs and JSON metadata.
+4. The compiler embeds the version in the executable. `--version` never counts a
+   build, queries Git, reads mutable source metadata or changes running applications.
+
+Cargo invokes the adapter only when its build script is invalidated. A cached,
+no-op Cargo build therefore does not consume another reservation. CMake's build
+target deliberately reserves and relinks on each build invocation. Only its small
+generated version object recompiles; the stable public header does not invalidate
+application source files. Failed attempts
+after reservation consume their number rather than risk reusing an artifact ID.
+Different Cargo packages or build-system components have independent counters;
+multiple executables in one Cargo package share its reservation.
+
+Counter files must not be deleted to reset numbering. They are local to this
+checkout and cannot reconstruct unknown builds on another machine. Corrupt state,
+shallow histories, missing Git history and fork repositories fail explicitly rather
+than silently producing misleading zeros. Preserve `.app-version/` when moving an
+existing checkout; vendored fork repositories keep their separate version scheme.
+Projects which require generated data under `out/` can set
+`{"state_directory":"out/.app-version"}` in `build-support/app-version.json`.
+That path must remain inside the checkout. Preserve that directory instead.
+The display version is not an exact source identifier: an amendment can preserve
+the commit count and restart its build counter without changing the manual history
+generation. Keep the full source commit and native build ID when distinguishing
+those builds; uniqueness is scoped to a full commit and build component.
+
+Inspect the next build without reserving it:
+
+```bash
+python3 build-support/app_version.py --root . --component rust:. --version-only
+```
+
+Use the adapter's exact component name; packages within a workspace are independent.
+
+For Cargo, the adapter sets compiler environment versions without rewriting
+`Cargo.toml`, dependency constraints or the lockfile's package release numbers.
+CMake keeps `project(VERSION ...)` separate and embeds `.program_metadata` records.
+Build JSON includes the full source commit and dirty status for exact provenance.
+
+### Other Build Systems
+
+- Node/Electron: the normal `npm run build` variants reserve a version before
+  compilation. Electron freezes it into `dist/build-info.json`; the application
+  launcher's `--version` reads that artifact without starting Electron or rebuilding.
+  Web builds can copy their frozen record into a generated public asset.
+- Go: use `python3 build-support/build_go.py`, `make build` where provided, or
+  Wordelites' `just go-build`. Deployment scripts use that same entry point. It
+  injects the version with linker flags and writes adjacent build-info JSON. Raw
+  `go build` has no pre-build hook and deliberately reports unversioned development
+  rather than inventing a build count. `--output`, `--ldflags` and `--trimpath` are
+  supported; relative output paths are relative to the invoking working directory.
+- Python: the normal PEP 517 build invokes the original Hatch/setuptools backend,
+  then embeds `_app_version.json` in the wheel and updates every wheel RECORD hash.
+  Distribution release versions remain valid PEP 440 versions; the application
+  reports the separate `0.HISTORY.COMMITS-BUILD` version. Source distributions carry
+  the frozen identity and backend so their subsequent wheel build does not need Git
+  or reserve a second number for the same source-build pipeline. Editable builds
+  freeze a local stamp as well. Running or importing the package never invokes Git.
+- Android: configuration reads the next version without reserving it and supplies
+  the default and each APK variant's `versionName`. A `preBuild` dependency reserves
+  and verifies that exact identity before compilation, never during IDE sync or
+  `gradle help`. Configuration-cache inputs track the non-mutating query. Concurrent
+  builds or source changes which invalidate the preview fail rather than stamp
+  an APK with an unreserved or reused identity. Numeric
+  `versionCode` and signing settings are unchanged. A working Android SDK and the
+  project's original Gradle/Android plugin dependencies are still required.
+
+Native CMake targets define `APP_VERSION_BUILD` for their version handlers. Shared
+C++ files compile without generated desktop headers when reused by Android or
+standalone library/test builds. No system libraries or running applications are
+updated or restarted by these adapters.
+
+### Verify build versioning
+
+The canonical `version` checkout contains the focused regression suite:
+
+```bash
+UV_CACHE_DIR=/data/.cache/uv uv sync --dev
+UV_CACHE_DIR=/data/.cache/uv uv run python -m unittest discover -s tests -p test_app_version.py -v
+```
+
+It exercises actual Cargo/CMake/Go release artifacts and Python packages, cached
+builds, local dependency edits, Node stamps, full-SHA resets, zero-commit branches,
+concurrent allocation, corruption refusal, generated-directory policy, and commit
+counts beyond 99. Vendored consumers do not need the test-only Python dependencies.
