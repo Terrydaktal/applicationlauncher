@@ -2,8 +2,10 @@
 
 from contextlib import ExitStack
 import fcntl
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -125,3 +127,56 @@ class AgyUpdates(unittest.TestCase):
             database.write_bytes(b"a different fixture")
             with self.assertRaisesRegex(worker.Refused, "has not resumed the planned exact conversation"):
                 worker.check_program(plan, self.saved["pid"])
+
+    def test_only_login_context_is_carried_in_memory_to_the_child(self):
+        self.presence_fd(self.session)
+        saved_plan = worker.agy_plan(self.saved)
+        original_read = worker.read_limited
+        proc_environment = f"/proc/{self.saved['pid']}/environ"
+        captured = b"HOME=/fixture/home\0DBUS_SESSION_BUS_ADDRESS=unix:path=/fixture/bus\0GEMINI_API_KEY=fixture-secret\0"
+        with patch.object(worker, "read_limited", side_effect=lambda path, limit=worker.LIMIT:
+                          captured if path == proc_environment else original_read(path, limit)):
+            launch = worker.with_launch_context(saved_plan)
+        self.assertNotIn("agy_login_environment", saved_plan)
+        values = launch["agy_login_environment"]
+        self.assertEqual(values["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/fixture/bus")
+        self.assertIsNone(values["SSH_CONNECTION"])
+        self.assertNotIn("GEMINI_API_KEY", values)
+        self.assertNotIn("fixture-secret", worker.pane_command(launch)[-1])
+
+    @unittest.skipUnless(shutil.which("fish"), "Fish is required for the child environment test")
+    def test_fish_child_drops_stale_ssh_context_without_changing_its_parent(self):
+        probe = Path(self.saved["cwd"]) / "environment-probe.py"
+        probe.write_text("import json, os\nprint(json.dumps(dict(os.environ)))\n")
+        inherited = dict(HOME=self.saved["cwd"], PATH="/usr/bin", TERM="dumb",
+                         SSH_CONNECTION="inherited-from-tmux", DBUS_SESSION_BUS_ADDRESS="unix:path=/stale")
+        for original_ssh in (None, "192.0.2.1 22 192.0.2.2 443"):
+            with self.subTest(original_ssh=original_ssh):
+                context = dict.fromkeys(worker.AGY_LOGIN_ENVIRONMENT)
+                context.update(HOME=self.saved["cwd"], SSH_CONNECTION=original_ssh,
+                               DBUS_SESSION_BUS_ADDRESS="unix:path=/fixture bus/with\\quotes'")
+                command = worker.fish_command("/usr/bin/python3", ["python3", str(probe)], shutil.which("fish"),
+                                              environment=context)
+                command.insert(1, "--no-config")
+                command[-1] += "; echo parent:$SSH_CONNECTION; exit"
+                result = subprocess.run(command, env=inherited, stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True, check=True, timeout=5)
+                child, parent = result.stdout.splitlines()
+                self.assertEqual(json.loads(child).get("SSH_CONNECTION"), original_ssh)
+                self.assertEqual(json.loads(child)["DBUS_SESSION_BUS_ADDRESS"], context["DBUS_SESSION_BUS_ADDRESS"])
+                self.assertEqual(parent, "parent:inherited-from-tmux")
+
+    def test_changed_login_context_refuses_to_stop_or_report_verified_restart(self):
+        self.presence_fd(self.session)
+        plan = worker.with_launch_context(worker.agy_plan(self.saved))
+        context = dict(plan["agy_login_environment"], SSH_CONNECTION="changed")
+        with patch.object(worker, "agy_login_environment", return_value=context), \
+                patch.object(worker, "process", return_value=self.saved), \
+                patch.object(worker.signal, "pidfd_send_signal") as sent:
+            with self.assertRaisesRegex(worker.Refused, "login context changed; no interruption"):
+                worker.stop_program(plan)
+            sent.assert_not_called()
+            plan["installed"] = self.saved["image"]
+            with patch.object(worker, "foreground", return_value=(self.root, self.saved)):
+                with self.assertRaisesRegex(worker.Refused, "did not start with the preserved login context"):
+                    worker.check_program(plan, self.saved["pid"])

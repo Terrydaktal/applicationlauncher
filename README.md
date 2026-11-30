@@ -935,6 +935,10 @@ For agy, the updater verifies the selected process's exclusive conversation lock
 and local save, then resumes that exact conversation with `--conversation`, not
 `--continue`. Active child jobs and unverified or unsupported starts are refused.
 Finish any in-flight work first; unsent input and running work are not preserved.
+An agy restart preserves only its original desktop and SSH login settings,
+including absent variables, in the replacement process. Credentials are not
+copied, the login settings are not saved in the recovery file, and the result
+does not verify Google sign-in.
 
 Window updates require Codex to be idle, not child-process-free. The backend
 reads bounded turn-state events from that exact process's open main and related

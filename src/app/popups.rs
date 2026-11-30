@@ -891,6 +891,7 @@ struct WindowInfoPopup {
     tmux: Option<crate::windows::tmux_info::Lookup>,
     updated_process: Option<UpdatedProcessExpansion>,
     refresh_lookup: Option<WindowProcessTreeLookup>,
+    last_program_update: Option<InfoProgram>,
 }
 
 struct UpdatedProcessExpansion {
@@ -902,6 +903,14 @@ struct UpdatedProcessExpansion {
 }
 
 impl WindowInfoPopup {
+    fn subtitle(&self) -> &'static str {
+        if self.last_program_update == Some(InfoProgram::Agy) {
+            "agy updated and reopened the saved conversation. Sign-in was not verified; check the terminal if prompted."
+        } else {
+            "Expand a process to inspect its own metadata. Window details belong to the window owner."
+        }
+    }
+
     fn sync_window(
         &mut self,
         ctx: &egui::Context,
@@ -1153,6 +1162,7 @@ impl InfoPopups {
             return false;
         }
         let (identity, application) = program;
+        state.last_program_update = Some(application);
         let snapshot = state
             .lookup
             .as_ref()
@@ -2588,6 +2598,7 @@ impl App {
                 tmux: None,
                 updated_process: None,
                 refresh_lookup: None,
+                last_program_update: None,
             }),
         );
     }
@@ -2961,22 +2972,31 @@ impl App {
             InfoPopupData {
                 title: format!("Window Info: {}", window_info.title),
                 heading: window_info.title.clone(),
-                subtitle: "Expand a process to inspect its own metadata. Window details belong to the window owner.".to_string(),
+                subtitle: popup.subtitle().into(),
                 scroll_sensitivity: self.info_scroll_sensitivity,
                 rows: Vec::new(),
                 process_tree: Some(InfoProcessTree {
                     sections,
                     image_loader_helper_count: snapshot.map_or(0, |snapshot| {
-                        snapshot.nodes.iter().filter(|node| {
-                            popup.lookup.as_ref().is_some_and(|lookup| {
-                                lookup.is_image_loader_helper(node.identity)
+                        snapshot
+                            .nodes
+                            .iter()
+                            .filter(|node| {
+                                popup.lookup.as_ref().is_some_and(|lookup| {
+                                    lookup.is_image_loader_helper(node.identity)
+                                })
                             })
-                        }).count()
+                            .count()
                     }),
                     notice: if let Some(updated) = &popup.updated_process {
-                        format!("Update succeeded; refreshing {} information...", updated.application.label()).into()
+                        format!(
+                            "Update succeeded; refreshing {} information...",
+                            updated.application.label()
+                        )
+                        .into()
                     } else {
-                        snapshot.map(|snapshot| snapshot.notice.clone())
+                        snapshot
+                            .map(|snapshot| snapshot.notice.clone())
                             .unwrap_or_else(|| "Loading process tree...".into())
                     },
                 }),
@@ -4998,6 +5018,7 @@ mod tests {
             tmux: None,
             updated_process: None,
             refresh_lookup: None,
+            last_program_update: None,
         })
     }
 

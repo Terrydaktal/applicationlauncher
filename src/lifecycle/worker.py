@@ -4,6 +4,7 @@ Inspection never sends input or signals. Execution requires a daemon-owned,
 confirmed plan, revalidates it, and writes recovery metadata before disruption.
 """
 
+import base64
 import hashlib
 from contextlib import contextmanager
 import fcntl
@@ -28,6 +29,11 @@ TERMINAL_INTERFACE = "org.xfce.Terminal5"
 SHELLS = {"fish", "bash", "zsh"}
 COLOUR_ENVIRONMENT = {"NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "COLORTERM"}
 TERMINAL_ENVIRONMENT = COLOUR_ENVIRONMENT | {"TERM", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TZ"}
+AGY_LOGIN_ENVIRONMENT = (
+    "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+    "DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "GNOME_KEYRING_CONTROL",
+    "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
+)
 RESTART_METHODS = ("PrepareTabRestart", "CommitTabRestart", "CancelTabRestart", "GetTabRestartStatus")
 CODEX_SESSION_ERROR = "The exact Codex session is unavailable or ambiguous; resume --last is not used"
 PI_LAUNCHER = "pi-remote-qwen-radiance"
@@ -777,6 +783,33 @@ def agy_plan(saved):
                 argv=[executable, "--conversation", session["session_id"]], installed=file_identity(executable), **session)
 
 
+def agy_login_environment(saved):
+    if not same_process(saved):
+        raise Refused("The agy process changed before its login context could be read")
+    values = dict.fromkeys(AGY_LOGIN_ENVIRONMENT)
+    try:
+        environment = read_limited(f"/proc/{saved['pid']}/environ", 128 * 1024)
+        for entry in environment.split(b"\0"):
+            name, separator, value = entry.partition(b"=")
+            name = os.fsdecode(name)
+            if separator and name in values:
+                if values[name] is not None or len(value) > 4096:
+                    raise Refused("An agy login environment setting is ambiguous or too large")
+                values[name] = os.fsdecode(value)
+    except OSError as error:
+        raise Refused("Could not read agy's original login context") from error
+    if not same_process(saved):
+        raise Refused("The agy process changed while reading its login context")
+    return values
+
+
+def with_launch_context(program):
+    if program["kind"] == "agy":
+        # Read only at handoff. Keep this process metadata out of the recovery plan.
+        return dict(program, agy_login_environment=agy_login_environment(program["process"]))
+    return program
+
+
 def program_plan(saved, executable=None):
     name = kind(saved)
     if not os.path.isdir(saved["cwd"]):
@@ -1448,11 +1481,23 @@ def exit_receipt(path):
     return shlex.join(command) + " $status"
 
 
-def fish_command(executable, arguments, shell, receipt=None):
+def fish_command(executable, arguments, shell, receipt=None, *, environment=None):
     # A short exec shim preserves argv[0] independently of a pinned image path.
     # Fish remains the interactive parent, including after an interrupt/failed exit.
-    command = ["/usr/bin/python3", "-I", "-c", "import os,sys;os.execv(sys.argv[1],sys.argv[2:])",
-               executable, *arguments]
+    command = ["/usr/bin/python3", "-I", "-c"]
+    if environment is None:
+        command += ["import os,sys;os.execv(sys.argv[1],sys.argv[2:])", executable, *arguments]
+    else:
+        # An ASCII envelope avoids shell-specific quoting of paths and bus addresses.
+        encoded = base64.urlsafe_b64encode(json.dumps(environment).encode()).decode("ascii")
+        if len(encoded) > 16384:
+            raise Refused("The agy login context is too large for a safe handoff")
+        command += ["import base64,json,os,sys\n"
+                    "env = os.environ.copy()\n"
+                    "for key,value in json.loads(base64.urlsafe_b64decode(sys.argv[1])).items():\n"
+                    "    if value is None: env.pop(key,None)\n"
+                    "    else: env[key] = value\n"
+                    "os.execve(sys.argv[2],sys.argv[3:],env)", encoded, executable, *arguments]
     startup = shlex.join(command)
     if receipt is not None:
         startup += "; " + exit_receipt(receipt)
@@ -1463,7 +1508,8 @@ def pane_command(program, receipt=None):
     arguments = program["argv"]
     if program["kind"] in {"codex", "agy"}:
         argv0 = program["process"]["arguments"][0]
-        return fish_command(arguments[0], [argv0, *arguments[1:]], latest_binary("fish"), receipt)
+        return fish_command(arguments[0], [argv0, *arguments[1:]], latest_binary("fish"), receipt,
+                            environment=program.get("agy_login_environment"))
     if program["kind"] == "pi":
         shell = latest_binary("fish")
         command = shlex.join(arguments)
@@ -1495,6 +1541,9 @@ def check_program(program, root_pid):
     elif program["kind"] == "agy":
         if agy_session(active)["session_id"] != program["session_id"]:
             raise Refused("agy has not resumed the planned exact conversation")
+        expected = program.get("agy_login_environment")
+        if expected is not None and agy_login_environment(active) != expected:
+            raise Refused("agy did not start with the preserved login context")
     elif program["kind"] == "codex" and active["arguments"][1:] != program["argv"][1:]:
         raise Refused("Codex has not resumed the planned exact conversation")
 
@@ -1579,10 +1628,14 @@ def verify_server_programs(plan, replacement, pane_map, directory):
 def stop_program(program):
     if program["kind"] == "agy":
         saved = program["process"]
+        planned = dict(program)
+        expected = planned.pop("agy_login_environment", None)
         descriptor = os.pidfd_open(saved["pid"])
         try:
-            if not same_process(saved) or signature(agy_plan(process(saved["pid"]))) != signature(program):
+            if not same_process(saved) or signature(agy_plan(process(saved["pid"]))) != signature(planned):
                 raise Refused("The agy process, conversation or installed build changed; no interruption was attempted")
+            if expected is not None and agy_login_environment(saved) != expected:
+                raise Refused("The agy login context changed; no interruption was attempted")
             signal.pidfd_send_signal(descriptor, signal.SIGTERM)
         finally:
             os.close(descriptor)
@@ -1624,6 +1677,7 @@ def stop_program(program):
 
 def restart_pane(plan):
     server, pane, program = plan["server"], plan["pane_id"], plan["program"]
+    program = with_launch_context(program)
     command = pane_command(program)
     previous_remain = run_tmux(server, "show-options", "-p", "-v", "-t", pane, "remain-on-exit").strip()
     try:
@@ -1773,6 +1827,7 @@ def execute_locked(plan, system, directory):
     try:
         if plan["kind"] == "terminal_program":
             binding, program = plan["binding"], plan["program"]
+            program = with_launch_context(program)
             token = system.prepare(binding, pane_command(program), program["cwd"])
             leases.append((binding, token))
             stop_program(program)
@@ -1881,6 +1936,8 @@ def execute_locked(plan, system, directory):
             message += f" {len(plan['remote_clients'])} remote mosh tmux client(s) were disconnected; reconnect manually."
         elif plan["kind"] == "tmux_client":
             message = "tmux client updated in the same terminal tab. The original server, sessions and pane applications were left running. Recovery plan retained."
+        elif plan["kind"] in {"terminal_program", "tmux_pane"} and plan["program"]["kind"] == "agy":
+            message = "agy updated and reopened the saved conversation. Sign-in was not verified; check the terminal if prompted. Recovery plan retained."
         if restoration is not None:
             failed = sum(pane["status"] == "failed" for pane in restoration["panes"])
             restored = len(restoration["panes"]) - failed

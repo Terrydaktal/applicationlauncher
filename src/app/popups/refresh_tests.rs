@@ -343,6 +343,10 @@ fn completed_program_update_refreshes_the_same_info_window_and_rechecks_green_wi
                 &[owner.clone(), replacement.clone(), other.clone()],
             ));
             state.poll_updated_process(&ctx, first);
+            assert_eq!(
+                state.subtitle().contains("Sign-in was not verified"),
+                application == InfoProgram::Agy
+            );
             let new_id = process_info_section_id((first, &state.window.id), replacement.identity);
             assert_eq!(process_info_section_is_open(&ctx, new_id, false), expanded);
             assert!(process_info_section_is_open(
