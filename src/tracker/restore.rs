@@ -1697,7 +1697,9 @@ pub(super) fn tmux_terminal_arguments(tmux_arguments: Vec<String>) -> Vec<OsStri
         "-lc",
         // Saved values are argv, never interpolated into shell source. Remove
         // an inherited TMUX so attach cannot switch some other existing client.
-        "set -e TMUX; set -e TMUX_PANE; command tmux $argv; exec fish -l",
+        // XFCE resolves the active pane for image paste via the foreground
+        // process group leader. Give tmux the tty until it detaches.
+        "set -e TMUX; set -e TMUX_PANE; status job-control full; command tmux $argv; exec fish -l",
         "--",
     ]
     .map(OsString::from)
@@ -2577,7 +2579,7 @@ mod tests {
             tmux_terminal_arguments(vec!["-S".into(), "/tmp/a'; touch /tmp/bad; #".into()]);
         assert_eq!(
             arguments[3],
-            "set -e TMUX; set -e TMUX_PANE; command tmux $argv; exec fish -l"
+            "set -e TMUX; set -e TMUX_PANE; status job-control full; command tmux $argv; exec fish -l"
         );
         assert_eq!(arguments[4], "--");
         assert_eq!(arguments[6], "/tmp/a'; touch /tmp/bad; #");

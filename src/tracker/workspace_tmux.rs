@@ -774,6 +774,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(selected.trim(), "3");
+        let attach = super::super::restore::tmux_terminal_arguments(
+            tmux::attach_arguments(&restored.identity).unwrap(),
+        );
+        let output = Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/tmux_workspace_viewer.py"
+            ))
+            .arg(&socket)
+            .args(&attach[1..])
+            .env("HOME", cwd)
+            .env("XDG_CONFIG_HOME", cwd)
+            .env("XDG_DATA_HOME", cwd)
+            .env("XDG_CACHE_HOME", cwd)
+            .env("TERM", "xterm-256color")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let reused = restore_with(
             &saved,
             &mut SharedWindows::new(),
