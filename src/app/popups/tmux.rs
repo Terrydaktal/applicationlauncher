@@ -41,10 +41,6 @@ fn connection_rows(window: &WindowInfo, node: &ProcessInfoNode) -> Vec<InfoPopup
             row("Tmux foreground program", pane.process_name.clone()),
             row("Tmux foreground PID", pane.process_pid.to_string()),
         ]);
-        rows.iter_mut()
-            .find(|row| row.label == "Tmux session")
-            .unwrap()
-            .searched = true;
     }
     rows
 }
@@ -107,7 +103,6 @@ fn scoped_row(scope: InfoFieldScope, label: &str, value: String) -> InfoPopupRow
         label: label.into(),
         value,
         scope,
-        searched: false,
         separator_before: false,
         binary_is_current: None,
     }

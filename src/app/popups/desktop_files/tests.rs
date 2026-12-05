@@ -87,7 +87,7 @@ fn related_desktops_append_to_the_existing_field_without_replacing_primary_metad
             assert_eq!(row.value.matches(path).count(), 1);
         }
         assert_eq!(row.scope, InfoFieldScope::Installation);
-        assert!(row.searched && row.binary_is_current.is_none());
+        assert!(row.binary_is_current.is_none());
         assert!(
             rows.iter()
                 .any(|row| row.label == "Name" && row.value == primary.name)

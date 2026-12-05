@@ -1236,9 +1236,8 @@ mod tests {
                 .starts_with("Unknown")
         );
         assert!(
-            rows.iter().all(|row| !row.searched
-                && !row.separator_before
-                && row.binary_is_current.is_none())
+            rows.iter()
+                .all(|row| !row.separator_before && row.binary_is_current.is_none())
         );
     }
 
@@ -1308,10 +1307,7 @@ mod tests {
             value("Latest version on disk (ELF build ID)"),
             "bubblewrap 0.11.2 (on-disk-build-id)"
         );
-        assert!(
-            rows.iter()
-                .all(|row| !row.searched && row.binary_is_current.is_none())
-        );
+        assert!(rows.iter().all(|row| row.binary_is_current.is_none()));
     }
 
     #[test]
@@ -1345,7 +1341,7 @@ mod tests {
                     })
                     .unwrap();
                 assert_eq!(row.value, expected);
-                assert!(!row.searched && !row.separator_before && row.binary_is_current.is_none());
+                assert!(!row.separator_before && row.binary_is_current.is_none());
             }
         }
     }
@@ -1468,7 +1464,7 @@ mod tests {
             repository.value,
             version.latest_package_version.unwrap().display()
         );
-        assert!(repository.binary_is_current.is_none() && !repository.searched);
+        assert!(repository.binary_is_current.is_none());
     }
 
     #[test]
@@ -1766,10 +1762,7 @@ mod tests {
                 .iter()
                 .any(|row| row.label == "Executable Version (ELF build ID)")
         );
-        assert!(
-            rows.iter()
-                .all(|row| !row.searched && !row.separator_before)
-        );
+        assert!(rows.iter().all(|row| !row.separator_before));
         assert!(rows.iter().all(|row| !row.label.starts_with("Runtime ")));
         assert!(
             runtime_rows
@@ -1852,7 +1845,6 @@ mod tests {
         for row in &rows {
             assert_eq!(row.scope, InfoFieldScope::RunningInstance, "{}", row.label);
         }
-        assert!(!rows[2].searched);
         assert_eq!(
             rows.iter()
                 .find(|row| row.label == "Command line")
@@ -1897,7 +1889,6 @@ mod tests {
             );
             assert!(rows[owning..=owning + 1].iter().all(|row| {
                 row.scope == InfoFieldScope::Installation
-                    && !row.searched
                     && !row.separator_before
                     && row.binary_is_current.is_none()
             }));
@@ -3103,14 +3094,6 @@ mod tests {
             );
             assert_eq!(value("Uncompiled changes"), "Yes");
             assert_eq!(value("Type"), "FRK");
-            let searched_labels = vec!["Applicationlauncher title", "Application key"];
-            assert_eq!(
-                rows.iter()
-                    .filter(|row| row.searched)
-                    .map(|row| row.label.as_str())
-                    .collect::<Vec<_>>(),
-                searched_labels
-            );
         }
     }
 
@@ -3246,9 +3229,6 @@ mod tests {
                 || row.label == "Geometry"
                 || row.label == "Applicationlauncher title"));
             assert!(!rows.iter().any(|row| row.label == "Tmux session"));
-            if !active {
-                assert!(rows.iter().all(|row| !row.searched));
-            }
         }
     }
 

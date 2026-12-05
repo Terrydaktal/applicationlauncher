@@ -301,7 +301,6 @@ fn info_popup_layout_with_label_width(
     heading_font: egui::FontId,
     minimum_label_width: usize,
 ) -> (egui::text::LayoutJob, Vec<usize>) {
-    let searchable_value_color = egui::Color32::from_rgb(255, 236, 170);
     let mut layout_job = egui::text::LayoutJob::default();
     let mut divider_cursors = Vec::new();
     let format = |font_id: egui::FontId, color: egui::Color32| egui::TextFormat {
@@ -354,7 +353,7 @@ fn info_popup_layout_with_label_width(
             "Uncompiled changes" => {
                 uncompiled_changes_color(&row.value).unwrap_or(egui::Color32::WHITE)
             }
-            _ if row.searched => searchable_value_color,
+            "Latest version on disk (ELF build ID)" => egui::Color32::from_rgb(255, 236, 170),
             _ => egui::Color32::WHITE,
         });
         append_info_text(
@@ -367,11 +366,7 @@ fn info_popup_layout_with_label_width(
                 &mut layout_job,
                 &format!("{}\n", row.value),
                 body_font.clone(),
-                if row.searched {
-                    searchable_value_color
-                } else {
-                    egui::Color32::WHITE
-                },
+                egui::Color32::WHITE,
             );
         } else {
             append_info_text(
@@ -1063,7 +1058,6 @@ mod tests {
                 label: format!("Metadata {index}"),
                 scope: InfoFieldScope::Neutral,
                 value: "A long metadata value ".repeat(30),
-                searched: false,
                 separator_before: false,
                 binary_is_current: None,
             })
@@ -1140,7 +1134,6 @@ mod tests {
                     label: format!("Metadata {index}"),
                     scope: InfoFieldScope::Neutral,
                     value: "A long metadata value ".repeat(30),
-                    searched: false,
                     separator_before: false,
                     binary_is_current: None,
                 })
@@ -1186,7 +1179,6 @@ mod tests {
                 label: format!("Metadata {index}"),
                 scope: InfoFieldScope::Neutral,
                 value: "Captured value".into(),
-                searched: false,
                 separator_before: false,
                 binary_is_current: None,
             })
@@ -1409,7 +1401,6 @@ mod tests {
                     label: "Window PID".into(),
                     scope: InfoFieldScope::Window,
                     value: "1234".into(),
-                    searched: false,
                     separator_before: false,
                     binary_is_current: None,
                 },
@@ -1417,7 +1408,6 @@ mod tests {
                     label: "Version".into(),
                     scope: InfoFieldScope::RunningInstance,
                     value: "1.2.0".into(),
-                    searched: false,
                     separator_before: false,
                     binary_is_current: None,
                 },
@@ -1425,7 +1415,6 @@ mod tests {
                     label: "Active process".into(),
                     scope: InfoFieldScope::RunningInstance,
                     value: "codex".into(),
-                    searched: true,
                     separator_before: true,
                     binary_is_current: None,
                 },
@@ -1433,7 +1422,6 @@ mod tests {
                     label: "Working directory".into(),
                     scope: InfoFieldScope::RunningInstance,
                     value: "~/project".into(),
-                    searched: true,
                     separator_before: false,
                     binary_is_current: None,
                 },
@@ -1441,7 +1429,6 @@ mod tests {
                     label: "Running executable image original path".into(),
                     scope: InfoFieldScope::RunningInstance,
                     value: "/usr/bin/codex".into(),
-                    searched: false,
                     separator_before: true,
                     binary_is_current: None,
                 },
@@ -1489,7 +1476,6 @@ mod tests {
                         label: "Raw window title".into(),
                         scope: InfoFieldScope::Window,
                         value: raw_title.clone(),
-                        searched: false,
                         separator_before: false,
                         binary_is_current: None,
                     },
@@ -1546,7 +1532,6 @@ mod tests {
             label: "Raw window title".into(),
             scope: InfoFieldScope::Window,
             value: "\u{3bb} - T\u{0336}e\u{0336}r\u{0336}m\u{0336}i\u{0336}n\u{0336}a\u{0336}l\u{0336} [FRK]".into(),
-            searched: true,
             separator_before: false,
             binary_is_current: None,
         });
@@ -1556,7 +1541,6 @@ mod tests {
                 label: "Package".into(),
                 scope: InfoFieldScope::Installation,
                 value: "bash 5.3 [PDP]".into(),
-                searched: false,
                 separator_before: false,
                 binary_is_current: None,
             },
@@ -1567,7 +1551,6 @@ mod tests {
                 label: "Script name".into(),
                 scope: InfoFieldScope::InstanceContext,
                 value: "pi-remote-qwen-radiance".into(),
-                searched: false,
                 separator_before: false,
                 binary_is_current: None,
             },
@@ -1630,7 +1613,7 @@ mod tests {
                 .any(
                     |section| &projection.job.text[section.byte_range.clone()] == "Terminal"
                         && section.format.strikethrough.width > 0.0
-                        && section.format.color == egui::Color32::from_rgb(255, 236, 170)
+                        && section.format.color == egui::Color32::WHITE
                 )
         );
         for badge in ["[FRK]", "[PDP]"] {
@@ -1651,37 +1634,55 @@ mod tests {
     }
 
     #[test]
-    fn info_scope_colours_apply_only_to_labels_independently_of_search_and_status() {
+    fn info_scope_colours_apply_to_labels_and_disk_version_is_highlighted() {
         let cases = [
-            ("Ordinary", "value", false, None, egui::Color32::WHITE),
+            ("Ordinary", "value", None, egui::Color32::WHITE),
+            ("Process name", "xfce4-terminal", None, egui::Color32::WHITE),
             (
-                "Searchable",
-                "match",
-                true,
+                "Latest version on disk (ELF build ID)",
+                "Xfce Terminal 1.2.0 (build-id)",
                 None,
                 egui::Color32::from_rgb(255, 236, 170),
             ),
             (
+                "Applicationlauncher title",
+                "Terminal",
+                None,
+                egui::Color32::WHITE,
+            ),
+            (
+                "Application key",
+                "xfce4-terminal",
+                None,
+                egui::Color32::WHITE,
+            ),
+            ("Name", "Xfce Terminal", None, egui::Color32::WHITE),
+            (
+                "Latest package (in last Pacman sync)",
+                "xfce4-terminal 1.2.0-1",
+                None,
+                egui::Color32::WHITE,
+            ),
+            ("Comment", "Terminal Emulator", None, egui::Color32::WHITE),
+            (
+                "Desktop file",
+                "xfce4-terminal.desktop",
+                None,
+                egui::Color32::WHITE,
+            ),
+            (
                 "Current",
                 "current",
-                false,
                 Some(true),
                 egui::Color32::from_rgb(130, 225, 145),
             ),
             (
                 "Outdated",
                 "outdated",
-                true,
                 Some(false),
                 egui::Color32::from_rgb(255, 110, 110),
             ),
-            (
-                "Type",
-                "FRK",
-                false,
-                None,
-                egui::Color32::from_rgb(34, 211, 238),
-            ),
+            ("Type", "FRK", None, egui::Color32::from_rgb(34, 211, 238)),
         ];
         for (scope, label_colour) in [
             (
@@ -1707,11 +1708,10 @@ mod tests {
         ] {
             let rows: Vec<_> = cases
                 .iter()
-                .map(|(label, value, searched, status, _)| InfoPopupRow {
+                .map(|(label, value, status, _)| InfoPopupRow {
                     label: (*label).into(),
                     scope,
                     value: (*value).into(),
-                    searched: *searched,
                     separator_before: false,
                     binary_is_current: *status,
                 })
@@ -1724,7 +1724,7 @@ mod tests {
                 egui::FontId::proportional(20.0),
             );
             assert_eq!(layout.sections.len(), cases.len() * 2);
-            for (sections, (label, value, _, _, value_colour)) in
+            for (sections, (label, value, _, value_colour)) in
                 layout.sections.chunks_exact(2).zip(cases)
             {
                 assert_eq!(
@@ -1790,7 +1790,6 @@ mod tests {
                         label: label.into(),
                         scope: InfoFieldScope::Installation,
                         value: value.clone(),
-                        searched: false,
                         separator_before: false,
                         binary_is_current: None,
                     });
@@ -1800,7 +1799,6 @@ mod tests {
                         label: label.into(),
                         scope: InfoFieldScope::Installation,
                         value: format!("package 1.0 [{code}]"),
-                        searched: false,
                         separator_before: false,
                         binary_is_current: None,
                     });
@@ -1916,7 +1914,6 @@ mod tests {
                 label: "Root package".into(),
                 scope: InfoFieldScope::Installation,
                 value: "root 1.0 [AEP]".into(),
-                searched: false,
                 separator_before: false,
                 binary_is_current: None,
             }],
@@ -2034,7 +2031,6 @@ mod tests {
                     label: label.into(),
                     scope,
                     value: value(label, digit),
-                    searched: false,
                     separator_before: false,
                     binary_is_current: status,
                 });
@@ -2092,7 +2088,6 @@ mod tests {
                             } else {
                                 hash.into()
                             },
-                            searched: false,
                             separator_before: false,
                             binary_is_current: status,
                         },
@@ -2179,7 +2174,6 @@ mod tests {
                     label: "Uncompiled changes".into(),
                     scope: InfoFieldScope::Installation,
                     value: value.into(),
-                    searched: false,
                     separator_before: false,
                     binary_is_current: None,
                 };
@@ -2253,7 +2247,7 @@ mod tests {
         let white = egui::Color32::WHITE;
         for tree in [false, true] {
             for scale in [1.0, 2.0] {
-                for (clauses, searched, current) in [
+                for (clauses, current) in [
                     (
                         vec![
                             ("0 newer", green),
@@ -2262,7 +2256,6 @@ mod tests {
                             ("1815 inputs checked", white),
                             ("full build status unknown", yellow),
                         ],
-                        false,
                         Some(false),
                     ),
                     (
@@ -2274,7 +2267,6 @@ mod tests {
                             ("2 touched unchanged", white),
                             ("1815 inputs checked", white),
                         ],
-                        false,
                         Some(true),
                     ),
                     (
@@ -2287,20 +2279,10 @@ mod tests {
                             ("1815 inputs checked", white),
                             ("scan incomplete", yellow),
                         ],
-                        true,
                         None,
                     ),
-                    (
-                        vec![("Unknown", yellow), ("scan incomplete", yellow)],
-                        false,
-                        None,
-                    ),
+                    (vec![("Unknown", yellow), ("scan incomplete", yellow)], None),
                 ] {
-                    let base = if searched {
-                        egui::Color32::from_rgb(255, 236, 170)
-                    } else {
-                        white
-                    };
                     let value = clauses
                         .iter()
                         .map(|(clause, _)| *clause)
@@ -2310,7 +2292,6 @@ mod tests {
                         label: "Uncompiled changes".into(),
                         scope: InfoFieldScope::Installation,
                         value: value.clone(),
-                        searched,
                         separator_before: false,
                         // Executable identity colouring must not override input evidence.
                         binary_is_current: current,
@@ -2338,7 +2319,7 @@ mod tests {
                                     .iter()
                                     .find(|section| section.byte_range.contains(&byte))
                                     .unwrap();
-                                assert_eq!(section.format.color, base);
+                                assert_eq!(section.format.color, white);
                             }
                             cursor += separator.len();
                         }
@@ -2349,8 +2330,7 @@ mod tests {
                                 .find(|section| section.byte_range.contains(&byte))
                                 .unwrap();
                             assert_eq!(
-                                section.format.color,
-                                if *color == white { base } else { *color },
+                                section.format.color, *color,
                                 "clause={clause}, tree={tree}, scale={scale}"
                             );
                         }
@@ -2436,10 +2416,7 @@ mod tests {
                 .iter()
                 .find(|section| &layout.text[section.byte_range.clone()] == "codex\n")
                 .unwrap();
-            assert_eq!(
-                active_value.format.color,
-                egui::Color32::from_rgb(255, 236, 170)
-            );
+            assert_eq!(active_value.format.color, egui::Color32::WHITE);
         }
         let mut app_info = data;
         for row in &mut app_info.rows {
@@ -2551,7 +2528,6 @@ mod tests {
                             label: "Window PID".into(),
                             scope: InfoFieldScope::Window,
                             value: "1".into(),
-                            searched: false,
                             separator_before: false,
                             binary_is_current: None,
                         }],
@@ -2569,7 +2545,6 @@ mod tests {
                             label: "Process name".into(),
                             scope: InfoFieldScope::RunningInstance,
                             value: "fish".into(),
-                            searched: true,
                             separator_before: false,
                             binary_is_current: None,
                         }],
@@ -2592,7 +2567,6 @@ mod tests {
             label: label.into(),
             scope: InfoFieldScope::RunningInstance,
             value: value.into(),
-            searched: false,
             separator_before: false,
             binary_is_current: None,
         };
@@ -2805,7 +2779,6 @@ mod tests {
                             label: label.into(),
                             scope: InfoFieldScope::Installation,
                             value: value.into(),
-                            searched: false,
                             separator_before: false,
                             binary_is_current: None,
                         };
@@ -2924,7 +2897,6 @@ mod tests {
                             label: label.into(),
                             scope: InfoFieldScope::Installation,
                             value: value.into(),
-                            searched: false,
                             separator_before: false,
                             binary_is_current: None,
                         };
@@ -3131,7 +3103,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_headers_and_running_versions_are_coloured_but_disk_versions_stay_neutral() {
+    fn browser_disk_versions_are_pale_yellow_independently_of_running_version_status() {
         for browser in ["firefox", "chrome"] {
             for scale in [1.0, 2.0] {
                 for (current, running, installed) in [
@@ -3164,7 +3136,6 @@ mod tests {
                         label: label.into(),
                         value: value.into(),
                         scope,
-                        searched: false,
                         separator_before: false,
                         binary_is_current: if scope == InfoFieldScope::RunningInstance {
                             current
@@ -3186,7 +3157,10 @@ mod tests {
                             running_value.as_str(),
                             binary_current_color(current).unwrap_or(egui::Color32::WHITE),
                         ),
-                        (installed_value.as_str(), egui::Color32::WHITE),
+                        (
+                            installed_value.as_str(),
+                            egui::Color32::from_rgb(255, 236, 170),
+                        ),
                     ] {
                         let field = job
                             .sections
@@ -3238,7 +3212,6 @@ mod tests {
                     label: format!("Metadata {index}"),
                     scope: InfoFieldScope::Neutral,
                     value: "Value".into(),
-                    searched: false,
                     separator_before: false,
                     binary_is_current: None,
                 })
@@ -3470,7 +3443,6 @@ mod tests {
                         label: "Version".into(),
                         scope: InfoFieldScope::RunningInstance,
                         value: "Background probe finished".into(),
-                        searched: false,
                         separator_before: false,
                         binary_is_current: None,
                     });
@@ -4121,7 +4093,6 @@ mod tests {
                 label: "Raw window title".into(),
                 scope: InfoFieldScope::Window,
                 value: "Original title - Terminal".into(),
-                searched: false,
                 separator_before: false,
                 binary_is_current: None,
             });
@@ -4262,7 +4233,6 @@ mod tests {
                             label: "Capabilities".into(),
                             scope: InfoFieldScope::Installation,
                             value: "CLI  •  Primary role: Command-line tool".into(),
-                            searched: false,
                             separator_before: false,
                             binary_is_current: None,
                         });

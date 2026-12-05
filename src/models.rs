@@ -417,7 +417,6 @@ pub struct InfoPopupRow {
     pub label: String,
     pub scope: InfoFieldScope,
     pub value: String,
-    pub searched: bool,
     pub separator_before: bool,
     pub binary_is_current: Option<bool>,
 }

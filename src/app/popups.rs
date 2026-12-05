@@ -737,7 +737,6 @@ fn installed_application_rows(
             }
             .into()
         }),
-        searched: false,
         separator_before: false,
         binary_is_current: None,
     })
@@ -776,7 +775,6 @@ fn desktop_entry_rows(
                 exists,
                 pending,
             ),
-            true,
         ),
         (
             "Icon path",
@@ -785,26 +783,23 @@ fn desktop_entry_rows(
                 .or(fallback_icon)
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "-".into()),
-            false,
         ),
         (
             "Name",
             entry
                 .map(|entry| entry.name.clone())
                 .unwrap_or_else(|| "-".into()),
-            true,
         ),
         (
             "Comment",
             entry
                 .and_then(|entry| entry.comment.clone())
                 .unwrap_or_else(|| "-".into()),
-            true,
         ),
     ]
     .into_iter()
-    .filter(|(label, _, _)| *label == "Desktop file" || entry.is_some())
-    .map(|(label, value, searched)| InfoPopupRow {
+    .filter(|(label, _)| *label == "Desktop file" || entry.is_some())
+    .map(|(label, value)| InfoPopupRow {
         label: label.into(),
         scope: InfoFieldScope::Installation,
         value: if pending_entry && label != "Icon path" {
@@ -812,7 +807,6 @@ fn desktop_entry_rows(
         } else {
             value
         },
-        searched,
         separator_before: false,
         binary_is_current: None,
     })
@@ -1354,7 +1348,6 @@ fn development_rows(
         } else {
             value
         },
-        searched: false,
         separator_before: false,
         binary_is_current: None,
     })
@@ -1475,7 +1468,6 @@ pub(super) fn process_version_rows(
                     if pending { "Loading..." } else { "Unavailable" }.into()
                 }
             }),
-        searched: false,
         separator_before: false,
         binary_is_current: if label == "ELF build ID"
             && value.is_some_and(|value| !value.trim().is_empty())
@@ -1504,7 +1496,6 @@ pub(super) fn process_version_rows(
                     .and_then(|version| version.on_disk_candidate_reason.as_deref())
                     .unwrap_or("absolute argv[0]; running executable unverified")
             ),
-            searched: false,
             separator_before: false,
             binary_is_current: None,
         });
@@ -1572,7 +1563,6 @@ pub(super) fn application_version_rows(
             InfoFieldScope::RunningInstance
         },
         value,
-        searched: false,
         separator_before: false,
         binary_is_current: None,
     };
@@ -1785,7 +1775,6 @@ fn retained_script_rows(
         label: info_metadata_label(role, label),
         scope,
         value,
-        searched: false,
         separator_before: false,
         binary_is_current: None,
     };
@@ -1900,7 +1889,6 @@ fn python_script_rows(
         label: info_metadata_label(role, label),
         scope,
         value,
-        searched: false,
         separator_before: false,
         binary_is_current: None,
     };
@@ -2253,7 +2241,6 @@ fn append_pi_build_rows(
             label: info_metadata_label(role, label),
             scope,
             value: value.unwrap_or_else(|| "Unknown".into()),
-            searched: false,
             separator_before: false,
             binary_is_current,
         }
@@ -2310,22 +2297,20 @@ pub(super) fn window_info_rows(
     window_version_rows: Vec<InfoPopupRow>,
 ) -> Vec<InfoPopupRow> {
     let app_key = window_application_key(window);
-    let class_is_searched = !window.class.eq_ignore_ascii_case(&app_key);
-    let row = |label: &str, value: String, searched: bool| InfoPopupRow {
+    let row = |label: &str, value: String| InfoPopupRow {
         label: label.to_string(),
         scope: InfoFieldScope::Window,
         value,
-        searched,
         separator_before: false,
         binary_is_current: None,
     };
 
     let mut rows = vec![
-        row("Applicationlauncher title", window.title.clone(), true),
-        row("Raw window title", window.raw_title.clone(), false),
-        row("Application key", app_key, true),
-        row("Class", window.class.clone(), class_is_searched),
-        row("Window ID", window.id.clone(), false),
+        row("Applicationlauncher title", window.title.clone()),
+        row("Raw window title", window.raw_title.clone()),
+        row("Application key", app_key),
+        row("Class", window.class.clone()),
+        row("Window ID", window.id.clone()),
         row(
             "Geometry",
             window
@@ -2334,7 +2319,6 @@ pub(super) fn window_info_rows(
                     format!("x={x}, y={y}, width={width}, height={height}")
                 })
                 .unwrap_or_else(|| "Unavailable".to_string()),
-            false,
         ),
         row(
             "Minimized",
@@ -2342,17 +2326,14 @@ pub(super) fn window_info_rows(
                 .minimized
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "Unavailable".to_string()),
-            false,
         ),
         row(
             "Last activated",
             format_activation_time(window.last_activated_at_ms),
-            false,
         ),
         row(
             "Activation sequence",
             window.activation_sequence.to_string(),
-            false,
         ),
     ];
     rows.extend(window_version_rows);
@@ -2364,34 +2345,17 @@ pub(super) fn process_info_rows(
     node: &ProcessInfoNode,
     version_rows: Vec<InfoPopupRow>,
 ) -> Vec<InfoPopupRow> {
-    let active = window.active_process.is_some()
-        && window
-            .process_chain
-            .first()
-            .is_some_and(|entry| entry.pid == node.identity.pid);
-    let row = |scope, label: &str, value: String, searched: bool| InfoPopupRow {
+    let row = |label: &str, value: String| InfoPopupRow {
         label: label.to_string(),
-        scope,
+        scope: InfoFieldScope::RunningInstance,
         value,
-        searched,
         separator_before: false,
         binary_is_current: None,
     };
     let mut rows = vec![
+        row("Process name", node.name.clone()),
+        row("PID", node.identity.pid.to_string()),
         row(
-            InfoFieldScope::RunningInstance,
-            "Process name",
-            node.name.clone(),
-            active && window.active_process.as_ref() == Some(&node.name),
-        ),
-        row(
-            InfoFieldScope::RunningInstance,
-            "PID",
-            node.identity.pid.to_string(),
-            false,
-        ),
-        row(
-            InfoFieldScope::RunningInstance,
             "Running executable image original path",
             node.executable
                 .as_ref()
@@ -2401,37 +2365,25 @@ pub(super) fn process_info_rows(
                         .map(metadata_issue_value)
                         .unwrap_or_else(|| "Unavailable".into())
                 }),
-            false,
         ),
         row(
-            InfoFieldScope::RunningInstance,
             "Command line",
             node.command_line
                 .clone()
                 .unwrap_or_else(|| "Unavailable".into()),
-            active && node.command_line == window.command_line,
         ),
         row(
-            InfoFieldScope::RunningInstance,
             "Working directory",
             node.cwd.as_deref().map(display_path).unwrap_or_else(|| {
                 node.cwd_error
                     .map(metadata_issue_value)
                     .unwrap_or_else(|| "Unavailable".into())
             }),
-            active && node.cwd == window.cwd_path,
         ),
+        row("Parent PID", node.parent_pid.to_string()),
         row(
-            InfoFieldScope::RunningInstance,
-            "Parent PID",
-            node.parent_pid.to_string(),
-            false,
-        ),
-        row(
-            InfoFieldScope::RunningInstance,
             "Process start (ticks since boot)",
             node.identity.start_ticks.to_string(),
-            false,
         ),
     ];
     rows.extend(tmux::process_rows(window, node));
@@ -3735,7 +3687,6 @@ mod tests {
             assert_eq!(row.value, value);
             assert_eq!(row.scope, InfoFieldScope::Installation);
             assert!(row.binary_is_current.is_none());
-            assert!(!row.searched);
         }
     }
 
@@ -4791,7 +4742,7 @@ mod tests {
             let rows = application_info_rows(&popup);
             let desktop = rows.iter().find(|row| row.label == "Desktop file").unwrap();
             assert_eq!(desktop.value, expected);
-            assert!(desktop.searched && !desktop.separator_before);
+            assert!(!desktop.separator_before);
             assert_eq!(
                 rows.iter()
                     .filter(|row| row.label.starts_with("Desktop file"))
@@ -4904,13 +4855,6 @@ mod tests {
                 !rows
                     .iter()
                     .any(|row| row.label.contains("PID") || row.label == "Running version")
-            );
-            assert_eq!(
-                rows.iter()
-                    .filter(|row| row.searched)
-                    .map(|row| row.label.as_str())
-                    .collect::<Vec<_>>(),
-                ["Name", "Comment", "Desktop file"]
             );
         }
     }
@@ -5346,7 +5290,6 @@ mod tests {
                 label: format!("Metadata {index}"),
                 scope: InfoFieldScope::Neutral,
                 value: "Value".into(),
-                searched: false,
                 separator_before: false,
                 binary_is_current: None,
             })

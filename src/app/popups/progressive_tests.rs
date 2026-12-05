@@ -110,7 +110,6 @@ fn progressive_source_check_rows_show_known_metadata_immediately_and_replace_onl
     for (before, after) in initial.iter().zip(&finished) {
         assert_eq!(before.label, after.label);
         assert_eq!(before.scope, after.scope);
-        assert_eq!(before.searched, after.searched);
         assert_eq!(before.separator_before, after.separator_before);
         assert_eq!(before.binary_is_current, after.binary_is_current);
         if before.label != "Uncompiled changes" {

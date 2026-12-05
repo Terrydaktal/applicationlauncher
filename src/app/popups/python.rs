@@ -6,7 +6,6 @@ fn row(role: &str, scope: InfoFieldScope, label: &str, value: String) -> InfoPop
         label: info_metadata_label(role, label),
         scope,
         value,
-        searched: false,
         separator_before: false,
         binary_is_current: None,
     }
@@ -329,7 +328,6 @@ pub(super) fn module_sections(
                             .unwrap_or_else(|| module.path.display().to_string()),
                         scope,
                         value,
-                        searched: false,
                         separator_before: false,
                         binary_is_current: None,
                     });

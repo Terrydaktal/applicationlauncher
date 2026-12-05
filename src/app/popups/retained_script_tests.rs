@@ -586,7 +586,6 @@ fn hosted_application_data(ctx: &egui::Context, version: &ProcessVersion) -> Inf
         label: label.into(),
         scope: InfoFieldScope::RunningInstance,
         value: value.into(),
-        searched: false,
         separator_before: false,
         binary_is_current: version.running_latest_binary,
     };

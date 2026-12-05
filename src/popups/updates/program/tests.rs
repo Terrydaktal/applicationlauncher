@@ -290,7 +290,6 @@ fn program_confirmation_is_clickable_over_the_full_info_tree() {
                             label: format!("Field {index}"),
                             scope: InfoFieldScope::RunningInstance,
                             value: "Long process metadata value".repeat(5),
-                            searched: false,
                             separator_before: false,
                             binary_is_current: None,
                         })
