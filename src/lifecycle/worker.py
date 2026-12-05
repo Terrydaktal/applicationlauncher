@@ -353,11 +353,12 @@ def owned_json(path, header=False, private=False):
     return value, [metadata.st_dev, metadata.st_ino]
 
 
-def pi_activity(saved):
+def pi_activity(saved, port=None):
     root = Path.home() / PI_STATE_ROOT
     owned_directory(root)
     matches = []
-    for index, agent in enumerate(root.iterdir()):
+    agents = (root / f"agent-{port}",) if port is not None else root.iterdir()
+    for index, agent in enumerate(agents):
         if index >= 256:
             raise Refused("Pi activity directory exceeds its safety limit")
         if not agent.name.startswith("agent-") or not agent.name[6:].isdigit():
@@ -606,6 +607,41 @@ def pi_port_lease(launcher, port):
     raise Refused("Pi's Radiance launcher does not hold its recorded port lease")
 
 
+def pi_leased_port(launcher):
+    directory = Path.home() / PI_STATE_ROOT / "port-locks"
+    paths = set()
+    with os.scandir(f"/proc/{launcher['pid']}/fd") as descriptors:
+        for index, descriptor in enumerate(descriptors):
+            if index >= 512:
+                raise Refused("Too many descriptors to identify Pi's port lease")
+            try:
+                path = Path(os.readlink(descriptor.path))
+            except FileNotFoundError:
+                continue
+            if path.parent == directory and path.suffix == ".lock" and path.stem.isascii() and path.stem.isdigit():
+                paths.add(int(path.stem))
+    if len(paths) != 1 or not 1 <= (port := next(iter(paths))) <= 65535:
+        raise Refused("Pi's Radiance launcher does not have one identifiable port lease")
+    pi_port_lease(launcher, port)
+    return port
+
+
+def pi_legacy_activity_port(saved):
+    # The sealed launcher exports this as a lookup hint. The resulting receipt
+    # still has to match the exact PID, start time, port and session fingerprint.
+    key = b"QWEN_RADIANCE_LOCAL_PORT="
+    try:
+        environment = read_limited(f"/proc/{saved['pid']}/environ", 128 * 1024)
+    except OSError:
+        return None
+    ports = [entry.removeprefix(key) for entry in environment.split(b"\0") if entry.startswith(key)]
+    if not ports:
+        return None
+    if len(ports) != 1 or not ports[0].isdigit() or len(ports[0]) > 5 or not 1 <= int(ports[0]) <= 65535:
+        raise Refused("Pi's Radiance activity port is invalid or ambiguous")
+    return int(ports[0])
+
+
 def pi_python_connection(saved, launcher, executable, remote, port, *, require_idle):
     arguments = launcher["arguments"]
     if (launcher["image"] != file_identity("/usr/bin/python3") or len(arguments) < 2
@@ -667,7 +703,8 @@ def pi_plan(saved, *, require_idle=True):
     script = None if python_launcher else pi_launcher_image(launcher)
     if any(launcher[key] != saved[key] for key in ("group", "tty", "cwd")):
         raise Refused("Pi requires its verified Radiance launcher; the Node process title alone is not a restart recipe")
-    activity = pi_activity(saved)
+    port = pi_leased_port(launcher) if python_launcher else pi_legacy_activity_port(saved)
+    activity = pi_activity(saved, port)
     session = pi_session(saved, activity)
     published = shutil.which(PI_LAUNCHER)
     if not published:

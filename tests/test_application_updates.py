@@ -277,6 +277,13 @@ class PiSessions(unittest.TestCase):
         with self.assertRaisesRegex(worker.Refused, "one process-bound"):
             worker.pi_plan(self.saved)
 
+    def test_pi_activity_direct_lookup_checks_identity_without_looking_through_old_ports(self):
+        for port in range(2000, 2300):
+            (self.activity_root / f"agent-{port}").mkdir()
+        self.assertEqual(worker.pi_activity(self.saved, 8014), self.activity)
+        with self.assertRaisesRegex(worker.Refused, "identity does not match"):
+            worker.pi_activity(dict(self.saved, start=43), 8014)
+
     def test_pi_history_migration_requires_the_original_identity_and_same_inode(self):
         metadata = self.session.stat()
         original = str(self.home / "previous-project/exact-session.jsonl")
