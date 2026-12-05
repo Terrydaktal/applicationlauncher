@@ -3897,8 +3897,10 @@ mod tests {
         let documents: Vec<_> = windows.iter().map(window_search_document).collect();
         for query in ["recentneedle", "recentnedle"] {
             let (base, typo) = search_queries(query).unwrap();
-            let fuzzy = ranked_window_matches(&windows, &documents, &base, &typo, None, false);
-            let recent = ranked_window_matches(&windows, &documents, &base, &typo, None, true);
+            let fuzzy =
+                ranked_window_matches(&windows, &documents, &base, &typo, None, false, |_| true);
+            let recent =
+                ranked_window_matches(&windows, &documents, &base, &typo, None, true, |_| true);
             assert_eq!(fuzzy[0].window.id, "older", "{query}");
             assert_eq!(
                 recent
@@ -5234,7 +5236,8 @@ mod tests {
         let documents: Vec<_> = windows.iter().map(window_search_document).collect();
         let (base, typo) = search_queries("~").unwrap();
         for recent in [false, true] {
-            let matches = ranked_window_matches(&windows, &documents, &base, &typo, None, recent);
+            let matches =
+                ranked_window_matches(&windows, &documents, &base, &typo, None, recent, |_| true);
             assert_eq!(matches.len(), 2);
             assert!(
                 matches

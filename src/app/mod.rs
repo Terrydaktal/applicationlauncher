@@ -12,6 +12,7 @@ mod tests;
 mod view;
 #[cfg(test)]
 mod window_branding_tests;
+mod window_list;
 use eframe::egui;
 pub(crate) use helpers::{
     effective_list_row_height, filtered_search_cache_key, grid_move_down, grid_move_up, inset_rect,
@@ -307,6 +308,7 @@ fn run_history_action(
 pub(crate) struct App {
     mode: LauncherMode,
     windows: Vec<WindowInfo>,
+    window_list: window_list::WindowListAdmissions,
     launcher_window: Option<WindowInfo>,
     window_search_documents: Vec<PreparedSearchDocument>,
     dirty_window_search_documents: HashSet<String>,
@@ -539,12 +541,13 @@ impl App {
             return;
         };
         let event_sender = self.popup_event_sender.clone();
-        let builder = crate::icon::viewport(egui::ViewportId::from_hash_of("launcher_history_popup"))
-            .with_title("Window History and Sessions")
-            .with_inner_size([760.0, 620.0])
-            .with_min_inner_size([560.0, 420.0])
-            .with_resizable(true)
-            .with_always_on_top();
+        let builder =
+            crate::icon::viewport(egui::ViewportId::from_hash_of("launcher_history_popup"))
+                .with_title("Window History and Sessions")
+                .with_inner_size([760.0, 620.0])
+                .with_min_inner_size([560.0, 420.0])
+                .with_resizable(true)
+                .with_always_on_top();
         ctx.show_viewport_deferred(
             egui::ViewportId::from_hash_of("launcher_history_popup"),
             builder,
@@ -852,6 +855,7 @@ impl App {
         let mut app = Self {
             mode,
             windows: Vec::new(),
+            window_list: window_list::WindowListAdmissions::default(),
             launcher_window: None,
             window_search_documents: Vec::new(),
             dirty_window_search_documents: HashSet::new(),

@@ -223,9 +223,13 @@ pub(crate) fn rank_prepared_documents(
     base_query: &MetadataQuery,
     typo_query: &MetadataQuery,
     field_rank_model: Option<&FieldRankModel>,
+    eligible: impl Fn(usize) -> bool,
 ) -> Vec<(usize, SearchRank)> {
     let mut matches = Vec::new();
     for (index, document) in documents.iter().enumerate() {
+        if !eligible(index) {
+            continue;
+        }
         let score = scores.get(index).copied().unwrap_or(0.0);
         let candidate = document.candidate(score);
         let Some(rank) = base_query
@@ -275,32 +279,39 @@ pub(crate) fn ranked_app_matches(
         })
         .collect::<Vec<_>>();
 
-    rank_prepared_documents(documents, &scores, base_query, typo_query, field_rank_model)
-        .into_iter()
-        .filter_map(|(index, rank)| {
-            let app = apps.get(index)?;
-            if !show_system_settings_modules && app.is_settings_module {
-                return None;
-            }
-            let document = documents.get(index)?;
-            let (_, display_title, highlight_segments, title_is_typo) =
-                compute_display_title_and_highlights_for_rank(
-                    &full_search_visible_app_title(app),
-                    &document.values,
-                    typo_query,
-                    rank.clone(),
-                    70,
-                );
-            let is_pinned = pinned_positions.contains_key(app.desktop_file_path.as_path());
-            Some(RankedAppMatch {
-                app: app.clone(),
-                title_is_typo,
-                is_pinned,
-                display_title,
-                highlight_segments,
-            })
+    rank_prepared_documents(
+        documents,
+        &scores,
+        base_query,
+        typo_query,
+        field_rank_model,
+        |_| true,
+    )
+    .into_iter()
+    .filter_map(|(index, rank)| {
+        let app = apps.get(index)?;
+        if !show_system_settings_modules && app.is_settings_module {
+            return None;
+        }
+        let document = documents.get(index)?;
+        let (_, display_title, highlight_segments, title_is_typo) =
+            compute_display_title_and_highlights_for_rank(
+                &full_search_visible_app_title(app),
+                &document.values,
+                typo_query,
+                rank.clone(),
+                70,
+            );
+        let is_pinned = pinned_positions.contains_key(app.desktop_file_path.as_path());
+        Some(RankedAppMatch {
+            app: app.clone(),
+            title_is_typo,
+            is_pinned,
+            display_title,
+            highlight_segments,
         })
-        .collect()
+    })
+    .collect()
 }
 
 pub(crate) fn ranked_window_matches(
@@ -310,30 +321,37 @@ pub(crate) fn ranked_window_matches(
     typo_query: &MetadataQuery,
     field_rank_model: Option<&FieldRankModel>,
     order_by_last_activation: bool,
+    eligible: impl Fn(&WindowInfo) -> bool,
 ) -> Vec<RankedWindowMatch> {
     let scores = vec![0.0; documents.len()];
-    let mut matches: Vec<_> =
-        rank_prepared_documents(documents, &scores, base_query, typo_query, field_rank_model)
-            .into_iter()
-            .filter_map(|(index, rank)| {
-                let window = windows.get(index)?;
-                let document = documents.get(index)?;
-                let (_, display_title, highlight_segments, title_is_typo) =
-                    compute_display_title_and_highlights_for_rank(
-                        &full_search_visible_window_title(window),
-                        &document.values,
-                        typo_query,
-                        rank.clone(),
-                        70,
-                    );
-                Some(RankedWindowMatch {
-                    window: window.clone(),
-                    title_is_typo,
-                    display_title,
-                    highlight_segments,
-                })
-            })
-            .collect();
+    let mut matches: Vec<_> = rank_prepared_documents(
+        documents,
+        &scores,
+        base_query,
+        typo_query,
+        field_rank_model,
+        |index| windows.get(index).is_some_and(&eligible),
+    )
+    .into_iter()
+    .filter_map(|(index, rank)| {
+        let window = windows.get(index)?;
+        let document = documents.get(index)?;
+        let (_, display_title, highlight_segments, title_is_typo) =
+            compute_display_title_and_highlights_for_rank(
+                &full_search_visible_window_title(window),
+                &document.values,
+                typo_query,
+                rank.clone(),
+                70,
+            );
+        Some(RankedWindowMatch {
+            window: window.clone(),
+            title_is_typo,
+            display_title,
+            highlight_segments,
+        })
+    })
+    .collect();
     if order_by_last_activation {
         matches.sort_by_cached_key(|item| window_last_activation_sort_key(&item.window));
     }

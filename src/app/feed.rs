@@ -424,6 +424,22 @@ impl App {
         true
     }
 
+    fn sync_live_windows(&mut self) {
+        self.window_list.observe(&self.windows, Instant::now());
+        self.tmux_monitor.sync_windows(&self.windows);
+    }
+
+    pub(super) fn admit_ready_window_rows(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if self.window_list.admit_ready(now) {
+            self.schedule_window_search_refresh();
+            self.flush_pending_window_search_refresh();
+        }
+        if let Some(deadline) = self.window_list.next_deadline() {
+            ctx.request_repaint_after(deadline.saturating_duration_since(now));
+        }
+    }
+
     pub(super) fn apply_window_snapshot(&mut self, mut new_windows: Vec<WindowInfo>) {
         new_windows.retain(|window| {
             include_window_in_list(window, self.show_launcher_window, &mut self.launcher_window)
@@ -445,7 +461,7 @@ impl App {
             self.missing_window_counts.clear();
             self.windows_generation = self.windows_generation.wrapping_add(1);
             self.refresh_window_audio_cache();
-            self.tmux_monitor.sync_windows(&self.windows);
+            self.sync_live_windows();
             return;
         }
 
@@ -469,6 +485,10 @@ impl App {
             if let Some(new_window) = new_by_id.remove(&old_window.id) {
                 self.missing_window_counts.remove(&old_window.id);
                 merged.push(merge_reconciled_window(old_window, new_window));
+                continue;
+            }
+
+            if !self.window_list.includes(&old_window.id) {
                 continue;
             }
 
@@ -532,7 +552,7 @@ impl App {
             })
             .collect::<Vec<_>>();
         self.windows = merged;
-        self.tmux_monitor.sync_windows(&self.windows);
+        self.sync_live_windows();
         applicationlauncher::observe! { applicationlauncher::observability::set_gauge(
             applicationlauncher::observability::Gauge::GuiWindows,
             self.windows.len(),
@@ -645,7 +665,7 @@ impl App {
             match event {
                 WindowFeedEvent::Reset => {
                     audio_changed |= !self.windows.is_empty();
-                    changed |= !self.windows.is_empty();
+                    changed = true;
                     search_changed |= !self.windows.is_empty();
                     self.windows.clear();
                     self.launcher_window = None;
@@ -789,7 +809,7 @@ impl App {
         }
 
         if changed {
-            self.tmux_monitor.sync_windows(&self.windows);
+            self.sync_live_windows();
             applicationlauncher::observe! { applicationlauncher::observability::set_gauge(
                 applicationlauncher::observability::Gauge::GuiWindows,
                 self.windows.len(),
@@ -905,7 +925,7 @@ impl App {
             return;
         }
 
-        self.tmux_monitor.sync_windows(&self.windows);
+        self.sync_live_windows();
         self.seed_window_icon_cache();
         self.update_cached_windows_without_rerank(&cache_updates);
         if search_changed {

@@ -241,9 +241,9 @@ impl DefaultWindowsCache {
             }
         }
     }
-    pub(super) fn get(
+    pub(super) fn get<'a>(
         &mut self,
-        windows: &[WindowInfo],
+        windows: impl IntoIterator<Item = &'a WindowInfo>,
         recent_first: bool,
     ) -> Arc<Vec<WindowInfo>> {
         if let Some((recent, rows)) = &self.entry
@@ -252,7 +252,7 @@ impl DefaultWindowsCache {
             return Arc::clone(rows);
         }
         let mut sortable_windows = windows
-            .iter()
+            .into_iter()
             .cloned()
             .map(|window| {
                 let app_key = window_grouping_key(&window);

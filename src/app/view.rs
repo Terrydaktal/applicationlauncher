@@ -519,6 +519,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
 
+        self.admit_ready_window_rows(ctx);
         if let Some(deadline) = self.pending_window_search_refresh_at {
             let now = Instant::now();
             if self.search_query.trim().is_empty() || now >= deadline {
@@ -595,7 +596,7 @@ impl eframe::App for App {
                         ui,
                         &mut self.search_query,
                         self.mode,
-                        self.windows.len(),
+                        self.window_list.count(self.windows.len()),
                         self.order_windows_by_last_activation,
                     )
                     .inner;
@@ -733,7 +734,10 @@ impl eframe::App for App {
 			                        LauncherMode::Windows => {
                                     if has_search_query { self.rebuild_window_search_documents(); }
                                 if !has_search_query {
-                                    filtered_windows = self.default_windows_cache.get(&self.windows, self.order_windows_by_last_activation);
+                                    filtered_windows = self.default_windows_cache.get(
+                                        self.windows.iter().filter(|window| self.window_list.includes(&window.id)),
+                                        self.order_windows_by_last_activation,
+                                    );
                                     } else if let Some((base_query, typo_query)) =
                                         search_queries(&search_query)
                                     {
@@ -744,6 +748,7 @@ impl eframe::App for App {
                                     &typo_query,
                                     self.field_rank_model.as_ref(),
                                     self.order_windows_by_last_activation,
+                                    |window| self.window_list.includes(&window.id),
                                 );
                                         filtered_window_title_is_typos = Arc::new(ranked_windows
                                             .iter()
