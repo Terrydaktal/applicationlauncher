@@ -1,0 +1,787 @@
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{TmuxPaneRestore, TmuxSession, tmux};
+
+const MAX_SERVERS: usize = 16;
+const MAX_PANES: usize = 128;
+const MAX_SNAPSHOT_PANES: usize = 512;
+const MAX_SOCKET_LIST: usize = 2 * 1024 * 1024;
+const CAPTURE_BUDGET: Duration = Duration::from_secs(2);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const PLACEHOLDER: &[&str] = &["/bin/sleep", "120"];
+const ORIGIN_OPTION: &str = "@applicationlauncher-snapshot-origin";
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SavedTmuxWorkspace {
+    pub identity: TmuxSession,
+    pub active_window: u32,
+    pub windows: Vec<SavedTmuxWindow>,
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SavedTmuxWindow {
+    source: String,
+    index: u32,
+    name: String,
+    layout: String,
+    width: u32,
+    height: u32,
+    zoomed: bool,
+    pub panes: Vec<SavedTmuxPane>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SavedTmuxPane {
+    index: u32,
+    active: bool,
+    pub restore: TmuxPaneRestore,
+    #[serde(skip)]
+    pub process: Option<i32>,
+}
+
+fn command(socket: &Path, create: bool, args: &[&str]) -> Result<String, String> {
+    let mut command =
+        Command::new(crate::process::executable_path("tmux").ok_or("tmux is not installed")?);
+    command.arg("-S").arg(socket);
+    if !create {
+        tmux::owned_socket(socket)?;
+        command.arg("-N");
+    }
+    command
+        .args(args)
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .stdin(Stdio::null());
+    let result = crate::process::output_with_timeout(command, COMMAND_TIMEOUT)
+        .map_err(|err| err.to_string())?;
+    if !result.status.success() {
+        let detail: String = String::from_utf8_lossy(&result.stderr)
+            .trim()
+            .chars()
+            .take(240)
+            .collect();
+        return Err(format!("tmux {}: {detail}", args[0]));
+    }
+    if result.stdout.len() > 128 * 1024 {
+        return Err("Oversized tmux response".into());
+    }
+    String::from_utf8(result.stdout).map_err(|_| "Non-UTF-8 tmux response".into())
+}
+
+fn sockets(deadline: Instant) -> Vec<(PathBuf, i32)> {
+    let mut listing = String::new();
+    let Ok(file) = std::fs::File::open("/proc/net/unix") else {
+        return Vec::new();
+    };
+    if file
+        .take((MAX_SOCKET_LIST + 1) as u64)
+        .read_to_string(&mut listing)
+        .is_err()
+        || listing.len() > MAX_SOCKET_LIST
+    {
+        return Vec::new();
+    }
+    let listening: HashMap<&str, &str> = listing
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            (fields.len() == 8
+                && fields[3] == "00010000"
+                && fields[4] == "0001"
+                && Path::new(fields[7]).is_absolute())
+            .then(|| (fields[6], fields[7]))
+        })
+        .collect();
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in processes.take(65_536).flatten() {
+        if found.len() >= MAX_SERVERS || Instant::now() >= deadline {
+            break;
+        }
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|pid| pid.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if !entry
+            .metadata()
+            .is_ok_and(|metadata| metadata.uid() == rustix::process::getuid().as_raw())
+            || !std::fs::read_to_string(entry.path().join("comm"))
+                .is_ok_and(|name| name.trim() == "tmux: server")
+            || !std::fs::read_link(entry.path().join("exe")).is_ok_and(|path| {
+                matches!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("tmux" | "tmux (deleted)")
+                )
+            })
+        {
+            continue;
+        }
+        let Ok(descriptors) = std::fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        for descriptor in descriptors.take(1024).flatten() {
+            let Ok(target) = std::fs::read_link(descriptor.path()) else {
+                continue;
+            };
+            let Some(inode) = target
+                .to_str()
+                .and_then(|target| target.strip_prefix("socket:[")?.strip_suffix(']'))
+            else {
+                continue;
+            };
+            if let Some(socket) = listening.get(inode)
+                && tmux::owned_socket(Path::new(socket)).is_ok()
+                && !found
+                    .iter()
+                    .any(|(previous, _)| previous == Path::new(socket))
+            {
+                found.push((PathBuf::from(socket), pid));
+                if found.len() >= MAX_SERVERS {
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+pub(super) fn capture() -> Vec<SavedTmuxWorkspace> {
+    let deadline = Instant::now() + CAPTURE_BUDGET;
+    let mut result = Vec::new();
+    let mut pane_count = 0;
+    for (socket, pid) in sockets(deadline) {
+        let format = format!(
+            "{}\t#{{window_index}}\t#{{session_group}}",
+            tmux::SESSION_FORMAT
+        );
+        let Ok(sessions) = command(&socket, false, &["list-sessions", "-F", &format]) else {
+            continue;
+        };
+        for line in sessions.lines() {
+            if Instant::now() >= deadline || result.len() >= MAX_PANES {
+                return result;
+            }
+            let f = line.split('\t').collect::<Vec<_>>();
+            if f.len() != 6 {
+                continue;
+            }
+            let Some(identity) =
+                tmux::parse_session(&socket, &f[..4]).filter(|row| row.server_pid == pid)
+            else {
+                continue;
+            };
+            if let (Ok(active), Some(windows)) =
+                (f[4].parse(), capture_windows(&socket, &identity.session_id))
+            {
+                pane_count += windows
+                    .iter()
+                    .map(|window| window.panes.len())
+                    .sum::<usize>();
+                if pane_count > MAX_SNAPSHOT_PANES {
+                    return result;
+                }
+                result.push(SavedTmuxWorkspace {
+                    identity,
+                    active_window: active,
+                    windows,
+                    group: (!f[5].is_empty()).then(|| f[5].to_owned()),
+                });
+            }
+        }
+    }
+    result
+}
+
+fn capture_windows(socket: &Path, session: &str) -> Option<Vec<SavedTmuxWindow>> {
+    let windows = command(socket, false, &["list-windows", "-t", session, "-F",
+        "#{window_id}\t#{window_index}\t#{window_name}\t#{window_layout}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}"]).ok()?;
+    let count = windows.lines().count();
+    if !(1..=MAX_PANES).contains(&count) {
+        return None;
+    }
+    let inventory = command(socket, false, &["list-panes", "-s", "-t", session, "-F",
+        "#{window_id}\t#{pane_index}\t#{pane_active}\t#{pane_pid}\t#{pane_current_path}\t#{pane_current_command}"]).ok()?;
+    let rows = inventory.lines();
+    let mut by_window: HashMap<&str, Vec<SavedTmuxPane>> = HashMap::new();
+    if rows.clone().count() > MAX_PANES {
+        return None;
+    }
+    for row in rows {
+        let f = row.split('\t').collect::<Vec<_>>();
+        if f.len() != 6 {
+            return None;
+        }
+        let (restore, pid) =
+            tmux::parse_pane_with_process(&f[3..].join("\t")).unwrap_or_else(|| {
+                (
+                    TmuxPaneRestore {
+                        cwd: f[4].into(),
+                        kind: "unsupported".into(),
+                        ..Default::default()
+                    },
+                    0,
+                )
+            });
+        by_window.entry(f[0]).or_default().push(SavedTmuxPane {
+            index: f[1].parse().ok()?,
+            active: f[2] == "1",
+            restore,
+            process: (pid > 0).then_some(pid),
+        });
+    }
+    let capture = windows
+        .lines()
+        .map(|row| {
+            let f = row.split('\t').collect::<Vec<_>>();
+            if f.len() != 7 {
+                return None;
+            }
+            let mut panes = by_window.remove(f[0])?;
+            panes.sort_by_key(|pane| pane.index);
+            Some(SavedTmuxWindow {
+                source: f[0].to_owned(),
+                index: f[1].parse().ok()?,
+                name: f[2].into(),
+                layout: f[3].into(),
+                width: f[4].parse().ok()?,
+                height: f[5].parse().ok()?,
+                zoomed: f[6] == "1",
+                panes,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!capture.is_empty() && by_window.is_empty()).then_some(capture)
+}
+
+#[derive(Debug)]
+pub(super) struct RecreatedWorkspace {
+    pub identity: TmuxSession,
+    pub issues: Vec<String>,
+}
+
+pub(super) type SharedWindows = HashMap<(String, i32, String), ((u64, u64), String)>;
+
+pub(super) fn restore_inner(
+    saved: &SavedTmuxWorkspace,
+    shared: &mut SharedWindows,
+) -> Result<RecreatedWorkspace, String> {
+    restore_with(
+        saved,
+        shared,
+        None,
+        super::restore::workspace_pane_arguments,
+    )
+}
+
+fn origin_token(saved: &TmuxSession) -> Result<String, String> {
+    let identity = serde_json::to_vec(saved).map_err(|err| err.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(identity)))
+}
+
+fn exact_reconstruction(saved: &TmuxSession, origin: &str) -> Option<TmuxSession> {
+    let socket = Path::new(&saved.socket_path);
+    let rows = command(
+        socket,
+        false,
+        &["list-sessions", "-F", tmux::SESSION_FORMAT],
+    )
+    .ok()?;
+    let mut matches = rows
+        .lines()
+        .filter_map(|line| tmux::parse_session(socket, &line.split('\t').collect::<Vec<_>>()))
+        .filter(|session| session.session_name == saved.session_name);
+    let candidate = matches.next()?;
+    if matches.next().is_some()
+        || !command(
+            socket,
+            false,
+            &[
+                "show-options",
+                "-v",
+                "-t",
+                &candidate.session_id,
+                ORIGIN_OPTION,
+            ],
+        )
+        .is_ok_and(|value| value.trim() == origin)
+        || tmux::session_status(&candidate).ok()? != tmux::SessionStatus::Exact
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn restore_with(
+    saved: &SavedTmuxWorkspace,
+    shared: &mut SharedWindows,
+    config: Option<&str>,
+    pane_arguments: impl Fn(&TmuxPaneRestore) -> (String, Vec<String>, Option<String>),
+) -> Result<RecreatedWorkspace, String> {
+    let socket = Path::new(&saved.identity.socket_path);
+    let origin = origin_token(&saved.identity)?;
+    match tmux::session_status(&saved.identity) {
+        Ok(tmux::SessionStatus::Exact) => {
+            return Ok(RecreatedWorkspace {
+                identity: saved.identity.clone(),
+                issues: Vec::new(),
+
+            });
+        }
+        Ok(tmux::SessionStatus::Missing) => {}
+        Err(error) => {
+            let identity = exact_reconstruction(&saved.identity, &origin).ok_or(error)?;
+            return Ok(RecreatedWorkspace {
+                identity, issues: vec!["Reused a tmux session previously recreated from this snapshot; left it running".into()],
+            });
+        }
+    }
+    validate(saved)?;
+    tmux::ensure_socket_parent(&saved.identity.socket_path)?;
+    let first = &saved.windows[0];
+    let allow_server_start = tmux::listener_absent(socket);
+    let width = first.width.to_string();
+    let height = first.height.to_string();
+    let mut create = Vec::new();
+    if allow_server_start && let Some(config) = config {
+        create.extend(["-f", config]);
+    }
+    create.extend([
+        "new-session",
+        "-d",
+        "-P",
+        "-F",
+        tmux::SESSION_FORMAT,
+        "-s",
+        &saved.identity.session_name,
+        "-x",
+        &width,
+        "-y",
+        &height,
+        PLACEHOLDER[0],
+        PLACEHOLDER[1],
+    ]);
+    let initial = command(socket, allow_server_start, &create)?;
+    let identity = tmux::parse_session(socket, &initial.trim_end().split('\t').collect::<Vec<_>>())
+        .filter(|current| current.session_name == saved.identity.session_name)
+        .ok_or("Could not identify the newly created tmux session")?;
+    let metadata = socket.symlink_metadata().map_err(|err| err.to_string())?;
+    let socket_id = (metadata.dev(), metadata.ino());
+    let call = |args: &[&str]| -> Result<String, String> {
+        if !socket
+            .symlink_metadata()
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) == socket_id)
+            || !Path::new(&format!("/proc/{}", identity.server_pid)).exists()
+        {
+            return Err("The newly created tmux server changed during restore".into());
+        }
+        command(socket, false, args)
+    };
+    let placeholder = call(&[
+        "display-message",
+        "-p",
+        "-t",
+        &identity.session_id,
+        "#{window_id}",
+    ])?
+    .trim()
+    .to_owned();
+    if !numeric_id(&placeholder, '@') {
+        return Err("Could not identify the new tmux placeholder window".into());
+    }
+    let mut issues = Vec::new();
+    if saved.group.is_some() {
+        issues.push("Session-group membership was not replayed".into());
+    }
+    let mut linked = Vec::new();
+    let staged = (|| {
+        let scratch_index = (0..65_536)
+            .rev()
+            .find(|index| !saved.windows.iter().any(|window| window.index == *index))
+            .ok_or("No spare tmux window number")?;
+        call(&[
+            "move-window",
+            "-s",
+            &placeholder,
+            "-t",
+            &format!("{}:{scratch_index}", identity.session_id),
+        ])?;
+        let mut starts = Vec::new();
+        for window in &saved.windows {
+            let target = format!("{}:{}", identity.session_id, window.index);
+            let key = (
+                saved.identity.socket_path.clone(),
+                saved.identity.server_pid,
+                window.source.clone(),
+            );
+            if let Some((other_socket, source)) = shared.get(&key)
+                && *other_socket == socket_id
+            {
+                call(&["link-window", "-s", source, "-t", &target])?;
+                continue;
+            }
+            let response = call(&[
+                "new-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{window_id}\t#{pane_id}",
+                "-t",
+                &target,
+                "-n",
+                &window.name,
+                PLACEHOLDER[0],
+                PLACEHOLDER[1],
+            ])?;
+            let Some((window_id, pane_id)) = response.trim_end().split_once('\t') else {
+                return Err("Could not identify a reconstructed tmux window".into());
+            };
+            if !numeric_id(window_id, '@') || !numeric_id(pane_id, '%') {
+                return Err("Invalid reconstructed tmux window or pane ID".into());
+            }
+            let mut pane_ids = vec![pane_id.to_owned()];
+            for _ in window.panes.iter().skip(1) {
+                let pane = call(&[
+                    "split-window",
+                    "-d",
+                    "-P",
+                    "-F",
+                    "#{pane_id}",
+                    "-t",
+                    window_id,
+                    PLACEHOLDER[0],
+                    PLACEHOLDER[1],
+                ])?;
+                let pane = pane.trim();
+                if !numeric_id(pane, '%') {
+                    return Err("Invalid reconstructed tmux pane ID".into());
+                }
+                pane_ids.push(pane.to_owned());
+            }
+            call(&[
+                "resize-window",
+                "-t",
+                window_id,
+                "-x",
+                &window.width.to_string(),
+                "-y",
+                &window.height.to_string(),
+            ])?;
+            call(&["select-layout", "-t", window_id, &window.layout])?;
+            let active = window
+                .panes
+                .iter()
+                .position(|pane| pane.active)
+                .ok_or("Invalid saved active pane")?;
+            call(&["select-pane", "-t", &pane_ids[active]])?;
+            if window.zoomed {
+                call(&["resize-pane", "-Z", "-t", &pane_ids[active]])?;
+            }
+            linked.push((key, (socket_id, window_id.to_owned())));
+            for (pane, id) in window.panes.iter().zip(pane_ids) {
+                starts.push((window.index, pane, id));
+            }
+        }
+        call(&[
+            "select-window",
+            "-t",
+            &format!("{}:{}", identity.session_id, saved.active_window),
+        ])?;
+        call(&["kill-window", "-t", &placeholder])?;
+        Ok(starts)
+    })();
+    let starts = match staged {
+        Ok(starts) => starts,
+        Err(error) => {
+            // Only retire our detached placeholder session. A client attaching
+            // during staging takes ownership of the partial result.
+            if call(&[
+                "display-message",
+                "-p",
+                "-t",
+                &identity.session_id,
+                "#{session_attached}",
+            ])
+            .is_ok_and(|output| output.trim() == "0")
+            {
+                let _ = call(&["kill-session", "-t", &identity.session_id]);
+            }
+            return Err(error);
+        }
+    };
+    for (window, pane, id) in starts {
+        let (cwd, argv, qualification) = pane_arguments(&pane.restore);
+        if let Some(note) = qualification {
+            issues.push(format!("Window {window}, pane {}: {note}", pane.index));
+        }
+        // Keep the rebuilt pane address even if the process immediately exits.
+        if let Err(error) = call(&["set-option", "-p", "-t", &id, "remain-on-exit", "on"]) {
+            issues.push(format!("Window {window}, pane {}: {error}", pane.index));
+            continue;
+        }
+        let mut args = vec!["respawn-pane", "-k", "-t", &id, "-c", cwd.as_str()];
+        args.extend(argv.iter().map(String::as_str));
+        if let Err(error) = call(&args) {
+            issues.push(format!("Window {window}, pane {}: {error}", pane.index));
+        }
+    }
+    if let Err(error) = call(&[
+        "set-option",
+        "-t",
+        &identity.session_id,
+        ORIGIN_OPTION,
+        &origin,
+    ]) {
+        issues.push(format!("Could not mark reconstructed session: {error}"));
+    }
+    shared.extend(linked);
+    Ok(RecreatedWorkspace {
+        identity,
+        issues,
+    })
+}
+
+fn validate(saved: &SavedTmuxWorkspace) -> Result<(), String> {
+    if !tmux::valid_session(&saved.identity)
+        || !tmux::valid_session_name(&saved.identity.session_name)
+        || saved.windows.is_empty()
+        || !saved
+            .windows
+            .iter()
+            .any(|window| window.index == saved.active_window)
+        || saved
+            .windows
+            .iter()
+            .map(|window| window.panes.len())
+            .sum::<usize>()
+            > MAX_PANES
+    {
+        return Err("Invalid or oversized saved tmux workspace".into());
+    }
+    let mut indices = HashSet::new();
+    for window in &saved.windows {
+        let mut panes = HashSet::new();
+        if !indices.insert(window.index)
+            || !numeric_id(&window.source, '@')
+            || !tmux::valid_text(&window.name)
+            || window.name.len() > 256
+            || window.name == ";"
+            || !tmux::valid_text(&window.layout)
+            || !window
+                .layout
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || b"x,[]{}".contains(&byte))
+            || !(2..=1000).contains(&window.width)
+            || !(2..=1000).contains(&window.height)
+            || window.panes.iter().filter(|pane| pane.active).count() != 1
+            || !window.panes.iter().all(|pane| panes.insert(pane.index))
+        {
+            return Err("Invalid saved tmux window or pane layout".into());
+        }
+    }
+    Ok(())
+}
+
+fn numeric_id(id: &str, prefix: char) -> bool {
+    id.strip_prefix(prefix).is_some_and(|id| {
+        !id.is_empty() && id.len() <= 20 && id.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PrivateServer(PathBuf);
+
+    impl PrivateServer {
+        fn socket(&self) -> PathBuf {
+            self.0.join("socket")
+        }
+    }
+
+    impl Drop for PrivateServer {
+        fn drop(&mut self) {
+            let _ = command(&self.socket(), false, &["kill-server"]);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "uses only a private tmux socket and harmless placeholder processes"]
+    fn private_detached_workspace_replays_multiple_windows_and_panes_and_refuses_collision() {
+        let directory = std::env::temp_dir().join(format!("al-workspace-{}", std::process::id()));
+        let server = PrivateServer(directory);
+        std::fs::create_dir(&server.0).unwrap();
+        let socket = server.socket();
+        let cwd = server.0.to_str().unwrap();
+        let config = server.0.join("tmux.conf");
+        std::fs::write(&config, "set -g status off\nset -g window-size latest\n").unwrap();
+        let config = config.to_str().unwrap();
+        let create = |name: &str| {
+            let output = command(
+                &socket,
+                true,
+                &[
+                    "-f",
+                    config,
+                    "new-session",
+                    "-d",
+                    "-P",
+                    "-F",
+                    tmux::SESSION_FORMAT,
+                    "-s",
+                    name,
+                    "-n",
+                    "first",
+                    "-c",
+                    cwd,
+                    "-x",
+                    "100",
+                    "-y",
+                    "30",
+                    PLACEHOLDER[0],
+                    PLACEHOLDER[1],
+                ],
+            )
+            .unwrap();
+            tmux::parse_session(&socket, &output.trim_end().split('\t').collect::<Vec<_>>())
+                .unwrap()
+        };
+        let identity = create("workspace");
+        let target = format!("{}:3", identity.session_id);
+        command(
+            &socket,
+            false,
+            &[
+                "new-window",
+                "-d",
+                "-t",
+                &target,
+                "-n",
+                "second",
+                "-c",
+                cwd,
+                PLACEHOLDER[0],
+                PLACEHOLDER[1],
+            ],
+        )
+        .unwrap();
+        command(
+            &socket,
+            false,
+            &[
+                "split-window",
+                "-h",
+                "-t",
+                &target,
+                "-c",
+                cwd,
+                PLACEHOLDER[0],
+                PLACEHOLDER[1],
+            ],
+        )
+        .unwrap();
+        command(&socket, false, &["select-window", "-t", &target]).unwrap();
+        command(
+            &socket,
+            false,
+            &["resize-window", "-t", &target, "-x", "86", "-y", "95"],
+        )
+        .unwrap();
+        let saved = SavedTmuxWorkspace {
+            windows: capture_windows(&socket, &identity.session_id).unwrap(),
+            identity,
+            active_window: 3,
+            group: None,
+        };
+        let stop = || {
+            command(&socket, false, &["kill-server"]).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !tmux::listener_absent(&socket) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                tmux::listener_absent(&socket),
+                "private tmux listener did not close"
+            );
+        };
+        stop();
+        let collision = create("workspace");
+        assert!(
+            restore_with(
+                &saved,
+                &mut SharedWindows::new(),
+                Some("/dev/null"),
+                |_| unreachable!()
+            )
+            .unwrap_err()
+            .contains("unrelated tmux session")
+        );
+        assert_eq!(
+            tmux::session_status(&collision),
+            Ok(tmux::SessionStatus::Exact)
+        );
+        stop();
+        let replay = |_: &TmuxPaneRestore| {
+            (
+                cwd.into(),
+                PLACEHOLDER.iter().map(|arg| arg.to_string()).collect(),
+                None,
+            )
+        };
+        let restored = restore_with(
+            &saved,
+            &mut SharedWindows::new(),
+            Some(config),
+            replay,
+        )
+        .unwrap();
+        assert!(restored.issues.is_empty(), "{:?}", restored.issues);
+        let captures = capture_windows(&socket, &restored.identity.session_id).unwrap();
+        assert_eq!(
+            captures
+                .iter()
+                .map(|window| (window.index, window.name.as_str(), window.panes.len()))
+                .collect::<Vec<_>>(),
+            [(0, "first", 1), (3, "second", 2)]
+        );
+        let selected = command(
+            &socket,
+            false,
+            &[
+                "display-message",
+                "-p",
+                "-t",
+                &restored.identity.session_id,
+                "#{window_index}",
+            ],
+        )
+        .unwrap();
+        assert_eq!(selected.trim(), "3");
+        let reused = restore_with(
+            &saved,
+            &mut SharedWindows::new(),
+            Some("/dev/null"),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(tmux::same_session(&restored.identity, &reused.identity));
+
+    }
+}

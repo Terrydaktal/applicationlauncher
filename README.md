@@ -278,7 +278,7 @@ adjustments and failures.
 | Browser | The application window. Tabs and URLs depend on the browser's own restore feature. |
 | File manager | The saved directory when the path is known and available. |
 | Terminal | Working directory and a supported launch recipe. Shell state, scrollback, and arbitrary commands are not snapshots. |
-| Local tmux | Reattachment to a surviving session by its exact identity, without restarting its programs. If it no longer exists, the saved information can recreate the session but not its full layout or unsaved pane state. |
+| Local tmux | Reattach to a surviving session without restarting its programs. New snapshots save windows, splits and active selection separately, including detached sessions. Missing sessions can be rebuilt without attaching to an unrelated session with the same name. |
 
 ### What a restore can reconstruct
 
@@ -296,12 +296,12 @@ membership or skip-switcher state cannot be reproduced), and **Failed**. A
 changed placement or missing launch recipe is not silently counted as exact.
 
 A saved tmux attachment includes its local server socket and session ID,
-name and creation time, including custom listeners. An exact surviving
-session is attached without replacing its panes or detaching another client.
-For a missing session, the restore recipe can start a new one in the saved
-directory with a supported foreground app or fresh shell. It cannot recreate
-unsaved state, arbitrary commands, extra panes/windows, or remote tmux behind
-SSH.
+name and creation time, including custom listeners. Restore does not change
+surviving panes or detach other clients. A newly reconstructed session is
+marked with its original identity so another restore of that snapshot reuses
+it without replaying its jobs. Linked windows can share a reconstructed
+window; original session-group membership, scrollback, unsaved state and
+remote tmux behind SSH are not replayed.
 
 New snapshots capture exact Codex, agy and supported Pi identities for
 direct terminals and tmux panes. When a Codex directory is missing, restore

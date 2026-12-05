@@ -8,6 +8,7 @@ mod restore_capture;
 mod service;
 mod terminal_upgrade;
 mod tmux;
+mod workspace_tmux;
 
 pub use application_update::{
     ApplicationRestoration, ApplicationRestorePane, ApplicationRestoreStatus,

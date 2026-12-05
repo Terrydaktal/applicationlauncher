@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use super::workspace_tmux::SavedTmuxWorkspace;
 use super::{HistoryEntry, RestoreSpec, SnapshotDetail, SnapshotSummary, TrackedWindow};
 
 const MAX_HISTORY_ENTRIES: i64 = 10_000;
@@ -395,10 +396,21 @@ impl TrackerDatabase {
         last_periodic_snapshot_at_ms(&self.connection)
     }
 
+    #[cfg(test)]
     pub fn create_periodic_snapshot_if_due(
         &mut self,
         boot_id: &str,
         entries: &[(TrackedWindow, RestoreSpec)],
+        created_at_ms: i64,
+    ) -> Result<Option<i64>, String> {
+        self.create_periodic_workspace_if_due(boot_id, entries, &[], created_at_ms)
+    }
+
+    pub fn create_periodic_workspace_if_due(
+        &mut self,
+        boot_id: &str,
+        entries: &[(TrackedWindow, RestoreSpec)],
+        tmux: &[SavedTmuxWorkspace],
         created_at_ms: i64,
     ) -> Result<Option<i64>, String> {
         if entries.is_empty() {
@@ -411,7 +423,7 @@ impl TrackerDatabase {
         if !periodic_snapshot_delay(last_periodic_snapshot_at_ms(&tx)?, created_at_ms).is_zero() {
             return Ok(None);
         }
-        let id = insert_snapshot(&tx, None, "recent", boot_id, entries, created_at_ms)?;
+        let id = insert_snapshot(&tx, None, "recent", boot_id, entries, tmux, created_at_ms)?;
         // Promote one in twelve outgoing recent snapshots, oldest first. Updating
         // the kind preserves the original payload, ID and capture time, without
         // overlapping tiers. The phase survives restarts and transaction failures.
@@ -469,6 +481,7 @@ impl TrackerDatabase {
         Ok(Some(id))
     }
 
+    #[cfg(test)]
     pub fn create_snapshot(
         &mut self,
         name: Option<&str>,
@@ -513,6 +526,18 @@ impl TrackerDatabase {
         entries: &[(TrackedWindow, RestoreSpec)],
         created_at_ms: i64,
     ) -> Result<i64, String> {
+        self.create_workspace_snapshot(name, kind, boot_id, entries, &[], created_at_ms)
+    }
+
+    pub fn create_workspace_snapshot(
+        &mut self,
+        name: Option<&str>,
+        kind: &str,
+        boot_id: &str,
+        entries: &[(TrackedWindow, RestoreSpec)],
+        tmux: &[SavedTmuxWorkspace],
+        created_at_ms: i64,
+    ) -> Result<i64, String> {
         let tx = self
             .connection
             .transaction()
@@ -521,7 +546,7 @@ impl TrackerDatabase {
             tx.execute("DELETE FROM snapshots WHERE kind='recovery'", [])
                 .map_err(|err| err.to_string())?;
         }
-        let id = insert_snapshot(&tx, name, kind, boot_id, entries, created_at_ms)?;
+        let id = insert_snapshot(&tx, name, kind, boot_id, entries, tmux, created_at_ms)?;
         tx.commit().map_err(|err| err.to_string())?;
         Ok(id)
     }
@@ -577,7 +602,23 @@ impl TrackerDatabase {
                 }
             }
         }
-        Ok(Some(SnapshotDetail { summary, windows }))
+        let tmux: Option<String> = self
+            .connection
+            .query_row("SELECT tmux_json FROM snapshots WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .map_err(|err| err.to_string())?;
+        let tmux = tmux
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|err| format!("Invalid saved tmux workspace: {err}"))?
+            .unwrap_or_default();
+        Ok(Some(SnapshotDetail {
+            summary,
+            windows,
+            tmux,
+        }))
     }
 
     pub fn delete_snapshot(&self, id: i64) -> Result<(), String> {
@@ -661,7 +702,7 @@ fn migrate_snapshot_provenance(connection: &mut Connection) -> Result<(), String
             .map_err(|err| err.to_string())?
     };
     // Nullable additive columns preserve old records and compatibility with old writers.
-    for column in ["daemon_version", "daemon_build_id"] {
+    for column in ["daemon_version", "daemon_build_id", "tmux_json"] {
         if !columns.contains(column) {
             tx.execute(
                 &format!("ALTER TABLE snapshots ADD COLUMN {column} TEXT"),
@@ -679,11 +720,13 @@ fn insert_snapshot(
     kind: &str,
     boot_id: &str,
     entries: &[(TrackedWindow, RestoreSpec)],
+    tmux: &[SavedTmuxWorkspace],
     created_at_ms: i64,
 ) -> Result<i64, String> {
     tx.execute(
-        "INSERT INTO snapshots(name,kind,created_at_ms,boot_id,daemon_version,daemon_build_id) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![name, kind, created_at_ms, boot_id, env!("CARGO_PKG_VERSION"), crate::BUILD_ID],
+        "INSERT INTO snapshots(name,kind,created_at_ms,boot_id,daemon_version,daemon_build_id,tmux_json) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![name, kind, created_at_ms, boot_id, env!("CARGO_PKG_VERSION"), crate::BUILD_ID,
+            (!tmux.is_empty()).then(|| serde_json::to_string(tmux)).transpose().map_err(|err| err.to_string())?],
     )
     .map_err(|err| err.to_string())?;
     let id = tx.last_insert_rowid();

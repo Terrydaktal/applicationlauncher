@@ -17,7 +17,8 @@ const MAX_PANE_PROCESSES: usize = 512;
 const SNAPSHOT_REFRESH_BUDGET: Duration = Duration::from_secs(1);
 const CLIENT_FORMAT: &str =
     "#{client_pid}\t#{session_id}\t#{session_created}\t#{pid}\t#{session_name}";
-const SESSION_FORMAT: &str = "#{session_id}\t#{session_created}\t#{pid}\t#{session_name}";
+pub(super) const SESSION_FORMAT: &str =
+    "#{session_id}\t#{session_created}\t#{pid}\t#{session_name}";
 const PANE_FORMAT: &str = "#{pane_pid}\t#{pane_current_path}\t#{pane_current_command}";
 // Literal C0/DEL bounds avoid colons that tmux treats as modifier separators.
 const LIVE_CLIENT_FORMAT: &str = "#{client_pid}\t#{session_id}\t#{session_created}\t#{pid}\t#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_current_path}\t#{pane_current_command}\t#{s|[\x01-\x1f\x7f]| |g:pane_title}";
@@ -775,7 +776,7 @@ fn cached_clients(socket: &Path) -> Vec<ClientSession> {
     clients
 }
 
-fn valid_text(value: &str) -> bool {
+pub(super) fn valid_text(value: &str) -> bool {
     !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control)
 }
 
@@ -793,7 +794,7 @@ pub(super) fn valid_session(session: &TmuxSession) -> bool {
         })
 }
 
-fn parse_session(socket: &Path, fields: &[&str]) -> Option<TmuxSession> {
+pub(super) fn parse_session(socket: &Path, fields: &[&str]) -> Option<TmuxSession> {
     if fields.len() != 4 {
         return None;
     }
@@ -845,13 +846,60 @@ fn query(socket: &Path, action: &str, format: &str) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|_| "Invalid tmux session metadata encoding".into())
 }
 
-fn owned_socket(socket: &Path) -> Result<(), String> {
-    let metadata = std::fs::metadata(socket)
+pub(super) fn owned_socket(socket: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(socket)
         .map_err(|_| "The saved tmux server socket is unavailable".to_owned())?;
     if !metadata.file_type().is_socket() || metadata.uid() != rustix::process::getuid().as_raw() {
         return Err("The tmux socket is not a socket owned by the current user".into());
     }
     Ok(())
+}
+
+pub(super) fn listener_absent(socket: &Path) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let path = socket.as_os_str().as_encoded_bytes();
+    if path.is_empty() || path.contains(&0) || !socket.is_absolute() {
+        return false;
+    }
+    match socket.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        _ if owned_socket(socket).is_err() => return false,
+        _ => {}
+    }
+    // Do not unlink a socket ourselves. On ECONNREFUSED, tmux can reclaim it
+    // using its own startup lock; the probe must not wait for a busy backlog.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path.len() >= address.sun_path.len() {
+        return false;
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(path) {
+        *slot = *byte as libc::c_char;
+    }
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1;
+    let result = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&address as *const libc::sockaddr_un).cast(),
+            length as libc::socklen_t,
+        )
+    };
+    result == -1
+        && matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECONNREFUSED | libc::ENOENT)
+        )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -870,17 +918,26 @@ pub(super) fn session_status(session: &TmuxSession) -> Result<SessionStatus, Str
     }
     let text = match query(socket, "list-sessions", SESSION_FORMAT) {
         Ok(text) => text,
-        Err(_) if !socket.exists() => return Ok(SessionStatus::Missing),
+        Err(_) if listener_absent(socket) => return Ok(SessionStatus::Missing),
         Err(err) => return Err(err),
     };
     let mut exact = false;
+    let mut collision = false;
     for line in text.lines().take(MAX_CLIENTS + 1) {
         let current = parse_session(socket, &line.split('\t').collect::<Vec<_>>())
             .ok_or("The tmux server returned invalid session metadata")?;
         exact |= same_session(session, &current);
+        collision |=
+            !same_session(session, &current) && session.session_name == current.session_name;
     }
     if text.lines().count() > MAX_CLIENTS {
         return Err("The tmux server returned too many sessions".into());
+    }
+    if !exact && collision {
+        return Err(format!(
+            "An unrelated tmux session named {:?} already exists on this socket",
+            session.session_name
+        ));
     }
     Ok(if exact {
         SessionStatus::Exact
@@ -970,7 +1027,7 @@ pub(super) fn recreate_arguments_with_agent(
     Some(arguments)
 }
 
-fn valid_session_name(name: &str) -> bool {
+pub(super) fn valid_session_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name
@@ -1575,7 +1632,11 @@ mod tests {
             capture_pane(&created).unwrap().cwd,
             server.directory.display().to_string()
         );
-        assert_eq!(session_status(&saved).unwrap(), SessionStatus::Missing);
+        assert!(
+            session_status(&saved)
+                .unwrap_err()
+                .contains("unrelated tmux session")
+        );
         let second = control_client(&server.program, &attach_arguments(&created).unwrap());
         server.wait_for_client(second.0.id());
         assert_eq!(server.clients().len(), 2);

@@ -45,7 +45,73 @@ pub(crate) struct WindowAssignment {
 }
 
 pub fn restore_snapshot(snapshot: &SnapshotDetail, current: &[TrackedWindow]) -> RestoreReport {
-    prepare_restore_specs(&snapshot.windows, current).report
+    prepare_workspace_restore(snapshot, current).report
+}
+
+pub(crate) fn prepare_workspace_restore(
+    snapshot: &SnapshotDetail,
+    current: &[TrackedWindow],
+) -> PreparedRestore {
+    if snapshot.tmux.is_empty() {
+        return prepare_restore_specs(&snapshot.windows, current);
+    }
+    let mut specifications = snapshot.windows.clone();
+    let mut shared = super::workspace_tmux::SharedWindows::new();
+    let mut refused = HashMap::new();
+    let mut tmux_outcomes = Vec::new();
+    let mut rebuilt = Vec::new();
+    for session in &snapshot.tmux {
+        let outcome = super::workspace_tmux::restore_inner(session, &mut shared);
+        let title = format!("tmux: {}", session.identity.session_name);
+        let associated = specifications.iter_mut().filter(|(_, row)| {
+            row.tmux_session
+                .as_ref()
+                .is_some_and(|saved| super::tmux::same_session(saved, &session.identity))
+        });
+        match outcome {
+            Ok(restored) => {
+                for (_, row) in associated {
+                    row.tmux_session = Some(restored.identity.clone());
+                }
+                if !super::tmux::same_session(&session.identity, &restored.identity) {
+                    rebuilt.push(restored);
+                }
+            }
+            Err(error) => {
+                for (window, _) in associated {
+                    refused.insert(window.id.clone(), error.clone());
+                }
+                tmux_outcomes.push(WindowRestoreOutcome {
+                    title,
+                    saved_window_id: String::new(),
+                    restored_window_id: None,
+                    status: RestoreOutcomeStatus::Failed,
+                    detail: error,
+                });
+            }
+        }
+    }
+    let mut prepared = prepare_restore_specs_with_refusals(&specifications, current, &refused);
+    for restored in rebuilt {
+        tmux_outcomes.push(WindowRestoreOutcome {
+            title: format!("tmux: {}", restored.identity.session_name),
+            saved_window_id: String::new(), restored_window_id: None,
+            status: RestoreOutcomeStatus::Adjusted,
+            detail: if restored.issues.is_empty() {
+                "Rebuilt tmux windows and panes and requested their programs; program readiness and scrollback were not restored or verified".into()
+            } else { restored.issues.join("; ") },
+        });
+    }
+    for outcome in &tmux_outcomes {
+        if outcome.status == RestoreOutcomeStatus::Failed {
+            prepared
+                .report
+                .failures
+                .push(format!("{}: {}", outcome.title, outcome.detail));
+        }
+    }
+    prepared.report.outcomes.extend(tmux_outcomes);
+    prepared
 }
 
 pub fn restore_entries(entries: &[HistoryEntry], current: &[TrackedWindow]) -> RestoreReport {
@@ -112,6 +178,14 @@ pub(crate) fn prepare_restore_specs(
     specs: &[(TrackedWindow, RestoreSpec)],
     current: &[TrackedWindow],
 ) -> PreparedRestore {
+    prepare_restore_specs_with_refusals(specs, current, &HashMap::new())
+}
+
+fn prepare_restore_specs_with_refusals(
+    specs: &[(TrackedWindow, RestoreSpec)],
+    current: &[TrackedWindow],
+    refused: &HashMap<String, String>,
+) -> PreparedRestore {
     let baseline_ids = current.iter().map(|window| window.id.clone()).collect();
     let existing = assign_windows(specs, current, &HashSet::new(), |_| false);
     let existing_by_spec = existing
@@ -125,6 +199,17 @@ pub(crate) fn prepare_restore_specs(
     let mut pending = Vec::new();
     for (index, (wanted, restore)) in specs.iter().enumerate() {
         let outcome_index = report.outcomes.len();
+        if let Some(reason) = refused.get(&wanted.id) {
+            report.failures.push(format!("{}: {reason}", wanted.title));
+            report.outcomes.push(WindowRestoreOutcome {
+                title: wanted.title.clone(),
+                saved_window_id: wanted.id.clone(),
+                status: RestoreOutcomeStatus::Failed,
+                restored_window_id: None,
+                detail: reason.clone(),
+            });
+            continue;
+        }
         if let Some(existing) = existing_by_spec.get(&index) {
             report.matched += 1;
             report.outcomes.push(WindowRestoreOutcome {
@@ -1249,6 +1334,51 @@ fn restore_directory(
         }
     }
     (home_directory(), true, Some("The saved directory is unavailable; opened a shell in home without replaying its program".into()))
+}
+
+pub(super) fn workspace_pane_arguments(
+    pane: &super::TmuxPaneRestore,
+) -> (String, Vec<String>, Option<String>) {
+    let (cwd, missing, adjustment) = restore_directory(Some(&pane.cwd), pane.agent.as_ref());
+    let directory = cwd.to_string_lossy().into_owned();
+    let shell = || vec!["fish".into(), "-l".into()];
+    if missing {
+        return (directory, shell(), adjustment);
+    }
+    let exact = agent_arguments(&pane.kind, pane.agent.as_ref(), &cwd, &pane.safe_arguments)
+        .map_err(|err| err.detail);
+    match exact {
+        Ok(Some(command)) => {
+            let mut argv = ["fish", "-lc", AGENT_RETURN_TO_FISH, "--"]
+                .map(String::from)
+                .to_vec();
+            argv.extend(command);
+            (directory, argv, adjustment)
+        }
+        Ok(None) if matches!(pane.kind.as_str(), "htop" | "nvtop") => {
+            match required_executable(&pane.kind) {
+                Ok(executable) => (
+                    directory,
+                    vec![
+                        "fish".into(),
+                        "-lc".into(),
+                        AGENT_RETURN_TO_FISH.into(),
+                        "--".into(),
+                        executable.to_string_lossy().into_owned(),
+                    ],
+                    adjustment,
+                ),
+                Err(error) => (directory, shell(), Some(error.detail)),
+            }
+        }
+        Ok(None) if pane.kind == "shell" => (directory, shell(), adjustment),
+        Ok(None) => (
+            directory,
+            shell(),
+            Some("No verified replay recipe; opened a shell".into()),
+        ),
+        Err(error) => (directory, shell(), Some(format!("{error}; opened a shell"))),
+    }
 }
 
 fn invalid_agent(detail: impl Into<String>) -> LaunchUnavailable {

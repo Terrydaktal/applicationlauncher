@@ -1267,12 +1267,13 @@ impl Runtime {
                 state.durable_generation,
             )
         };
-        super::restore_capture::snapshot(&mut windows);
-        let result = self.0.database.lock().unwrap().create_snapshot_with_entries(
+        let tmux = super::restore_capture::snapshot(&mut windows);
+        let result = self.0.database.lock().unwrap().create_workspace_snapshot(
             None,
             RECOVERY_KIND,
             &boot_id,
             &windows,
+            &tmux,
             now_ms(),
         );
         let mut state = self.0.state.lock().unwrap();
@@ -1318,13 +1319,13 @@ impl Runtime {
             state.periodic_write_in_flight = true;
             (windows, state.boot_id.clone())
         };
-        super::restore_capture::snapshot(&mut windows);
+        let tmux = super::restore_capture::snapshot(&mut windows);
         let result = self
             .0
             .database
             .lock()
             .unwrap()
-            .create_periodic_snapshot_if_due(&boot_id, &windows, timestamp_ms);
+            .create_periodic_workspace_if_due(&boot_id, &windows, &tmux, timestamp_ms);
         let mut state = self.0.state.lock().unwrap();
         state.periodic_write_in_flight = false;
         match result {
@@ -2390,12 +2391,13 @@ impl TrackerApi {
             let state = self.0.0.state.lock().unwrap();
             (state_snapshot_entries(&state), state.boot_id.clone())
         };
-        super::restore_capture::snapshot(&mut windows);
-        let result = self.0.0.database.lock().unwrap().create_snapshot_with_entries(
+        let tmux = super::restore_capture::snapshot(&mut windows);
+        let result = self.0.0.database.lock().unwrap().create_workspace_snapshot(
             Some(name.trim()),
             "named",
             &boot_id,
             &windows,
+            &tmux,
             now_ms(),
         );
         if result.is_ok() {
@@ -2427,8 +2429,7 @@ impl TrackerApi {
             let snapshot = snapshot.ok_or_else(|| format!("Snapshot {id} does not exist"))?;
             let claim = format!("snapshot:{id}");
             self.0.claim_restore(claim.clone())?;
-            let prepared =
-                super::restore::prepare_restore_specs(&snapshot.windows, &self.0.windows());
+            let prepared = super::restore::prepare_workspace_restore(&snapshot, &self.0.windows());
             let report = self.0.register_restore_report(prepared.report);
             if !prepared.pending.is_empty() {
                 self.0.schedule_layout_reconciliation(
@@ -2464,8 +2465,7 @@ impl TrackerApi {
         let result = snapshot.and_then(|snapshot| {
             let claim = "recovery".to_string();
             self.0.claim_restore(claim.clone())?;
-            let prepared =
-                super::restore::prepare_restore_specs(&snapshot.windows, &self.0.windows());
+            let prepared = super::restore::prepare_workspace_restore(&snapshot, &self.0.windows());
             let report = self.0.register_restore_report(prepared.report);
             if !prepared.pending.is_empty() {
                 self.0

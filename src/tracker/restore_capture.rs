@@ -67,7 +67,7 @@ pub(super) fn inspect<'a>(
 
 pub(super) fn snapshot(
     entries: &mut [(TrackedWindow, RestoreSpec)],
-) {
+) -> Vec<super::workspace_tmux::SavedTmuxWorkspace> {
     let mut direct = Vec::with_capacity(entries.len());
     for (window, saved) in entries.iter_mut() {
         if saved.terminal_kind.is_none() {
@@ -121,6 +121,30 @@ pub(super) fn snapshot(
             entry.agent = Some(capture.agent);
         }
     }
+    let mut inventory = super::workspace_tmux::capture();
+    let mut tmux_panes = inventory
+        .iter_mut()
+        .flat_map(|session| session.windows.iter_mut())
+        .flat_map(|window| window.panes.iter_mut())
+        .collect::<Vec<_>>();
+    let recipes = inspect(
+        tmux_panes
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, pane)| {
+                if agent_kind(&pane.restore.kind) {
+                    pane.restore.agent = Some(SavedAgent::Unavailable);
+                    Some((index, pane.process?, pane.restore.kind.as_str()))
+                } else {
+                    None
+                }
+            }),
+    );
+    for (index, capture) in recipes {
+        tmux_panes[index].restore.cwd = capture.cwd;
+        tmux_panes[index].restore.agent = Some(capture.agent);
+    }
+    inventory
 }
 
 #[cfg(test)]
@@ -142,9 +166,17 @@ mod tests {
                 (window, restore)
             })
             .collect();
-        snapshot(&mut entries);
+        let inventory = snapshot(&mut entries);
         let mut counts = std::collections::BTreeMap::new();
+        let mut missing_layouts = 0;
         for (window, restore) in entries {
+            if let Some(saved) = &restore.tmux_session
+                && !inventory
+                    .iter()
+                    .any(|session| super::super::tmux::same_session(saved, &session.identity))
+            {
+                missing_layouts += 1;
+            }
             let agent = restore
                 .agent
                 .as_ref()
@@ -163,6 +195,17 @@ mod tests {
             *counts.entry(kind.to_owned()).or_insert(0) += 1;
         }
         eprintln!("Terminal snapshot coverage: {counts:?}");
+        eprintln!(
+            "Missing attached tmux layouts: {missing_layouts}"
+        );
+        eprintln!(
+            "tmux workspace coverage: {} sessions, {} windows",
+            inventory.len(),
+            inventory
+                .iter()
+                .map(|session| session.windows.len())
+                .sum::<usize>()
+        );
         assert!(!counts.is_empty());
     }
 }

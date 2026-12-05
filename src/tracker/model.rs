@@ -268,6 +268,8 @@ pub struct SnapshotSummary {
 pub struct SnapshotDetail {
     pub summary: SnapshotSummary,
     pub windows: Vec<(TrackedWindow, RestoreSpec)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tmux: Vec<super::workspace_tmux::SavedTmuxWorkspace>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
