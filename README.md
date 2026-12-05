@@ -308,6 +308,12 @@ Afterwards, each window inherits the global tmux sizing policy unless it had
 an explicit override (including `manual`). Snapshots predating this field
 inherit the policy. The attached tmux client owns the viewer's foreground tty
 so XFCE can route image paste to the active Codex pane; detaching returns to Fish.
+For sessions with a saved desktop viewer, restore launches that viewer before
+starting pane programs and waits for tmux to confirm its default foreground
+and background. This lets programs such as Codex detect the actual palette
+on their first draw. Detached sessions start immediately. If a viewer fails
+to attach or its tmux server cannot confirm the palette, restore starts the
+programs anyway after a shared five-second wait and records a warning.
 
 New snapshots capture exact Codex, agy and supported Pi identities for
 direct terminals and tmux panes. When a Codex directory is missing, restore

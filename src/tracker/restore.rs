@@ -60,8 +60,25 @@ pub(crate) fn prepare_workspace_restore(
     let mut refused = HashMap::new();
     let mut tmux_outcomes = Vec::new();
     let mut rebuilt = Vec::new();
-    for session in &snapshot.tmux {
-        let outcome = super::workspace_tmux::restore_inner(session, &mut shared);
+    let mut sessions: Vec<_> = snapshot
+        .tmux
+        .iter()
+        .map(|session| {
+            let has_viewer = snapshot.windows.iter().any(|(_, row)| {
+                effective_terminal_kind(row) == Some("tmux")
+                    && row
+                        .tmux_session
+                        .as_ref()
+                        .is_some_and(|saved| super::tmux::same_session(saved, &session.identity))
+            });
+            (session, has_viewer)
+        })
+        .collect();
+    // A window linked into both a viewed and a detached session must start only once,
+    // under the session that will actually provide terminal defaults.
+    sessions.sort_by_key(|(_, viewed)| !viewed);
+    for (session, has_viewer) in sessions {
+        let outcome = super::workspace_tmux::restore_inner(session, &mut shared, has_viewer);
         let title = format!("tmux: {}", session.identity.session_name);
         let associated = specifications.iter_mut().filter(|(_, row)| {
             row.tmux_session
@@ -92,6 +109,7 @@ pub(crate) fn prepare_workspace_restore(
         }
     }
     let mut prepared = prepare_restore_specs_with_refusals(&specifications, current, &refused);
+    super::workspace_tmux::start_viewed_programs(&mut rebuilt, Duration::from_secs(5));
     for restored in rebuilt {
         tmux_outcomes.push(WindowRestoreOutcome {
             title: format!("tmux: {}", restored.identity.session_name),

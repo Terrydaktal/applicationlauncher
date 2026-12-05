@@ -307,6 +307,60 @@ fn parse_window_size(row: &str) -> Option<Option<String>> {
 pub(super) struct RecreatedWorkspace {
     pub identity: TmuxSession,
     pub issues: Vec<String>,
+    deferred: Vec<DeferredPane>,
+}
+
+#[derive(Debug)]
+struct DeferredPane {
+    id: String,
+    cwd: String,
+    argv: Vec<String>,
+}
+
+/// All viewers have now been launched. Use one shared deadline, not a timeout per pane.
+pub(super) fn start_viewed_programs(restores: &mut [RecreatedWorkspace], budget: Duration) {
+    let deadline = Instant::now() + budget;
+    while restores.iter().any(|r| !r.deferred.is_empty()) {
+        let mut viewers = HashMap::new();
+        for r in restores.iter_mut().filter(|r| !r.deferred.is_empty()) {
+            let socket = Path::new(&r.identity.socket_path);
+            let rows = viewers.entry(socket.to_owned()).or_insert_with(|| {
+                command(
+                    socket,
+                    false,
+                    &[
+                        "list-clients",
+                        "-F",
+                        "#{pid}:#{session_id}:#{client_palette_ready}",
+                    ],
+                )
+                .unwrap_or_default()
+            });
+            let ready = format!("{}:{}:1", r.identity.server_pid, r.identity.session_id);
+            if !rows.lines().any(|line| line == ready) {
+                if Instant::now() < deadline {
+                    continue;
+                }
+                r.issues.push("Viewer did not confirm its foreground and background colours before timeout; starting panes anyway".into());
+            }
+            if tmux::session_status(&r.identity) != Ok(tmux::SessionStatus::Exact) {
+                r.issues.push("Restored tmux session changed while waiting for its viewer; did not start its deferred programs".into());
+                r.deferred.clear();
+                continue;
+            }
+            for pane in r.deferred.drain(..) {
+                // No -k: never replace a process the user started during attachment.
+                let mut args = vec!["respawn-pane", "-t", &pane.id, "-c", &pane.cwd];
+                args.extend(pane.argv.iter().map(String::as_str));
+                if let Err(error) = command(socket, false, &args) {
+                    r.issues.push(format!("Pane {}: {error}", pane.id));
+                }
+            }
+        }
+        if restores.iter().any(|r| !r.deferred.is_empty()) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 pub(super) type SharedWindows = HashMap<(String, i32, String), ((u64, u64), String)>;
@@ -314,11 +368,13 @@ pub(super) type SharedWindows = HashMap<(String, i32, String), ((u64, u64), Stri
 pub(super) fn restore_inner(
     saved: &SavedTmuxWorkspace,
     shared: &mut SharedWindows,
+    has_viewer: bool,
 ) -> Result<RecreatedWorkspace, String> {
     restore_with(
         saved,
         shared,
         None,
+        has_viewer,
         super::restore::workspace_pane_arguments,
     )
 }
@@ -365,6 +421,7 @@ fn restore_with(
     saved: &SavedTmuxWorkspace,
     shared: &mut SharedWindows,
     config: Option<&str>,
+    has_viewer: bool,
     pane_arguments: impl Fn(&TmuxPaneRestore) -> (String, Vec<String>, Option<String>),
 ) -> Result<RecreatedWorkspace, String> {
     let socket = Path::new(&saved.identity.socket_path);
@@ -374,14 +431,14 @@ fn restore_with(
             return Ok(RecreatedWorkspace {
                 identity: saved.identity.clone(),
                 issues: Vec::new(),
-
+                deferred: Vec::new(),
             });
         }
         Ok(tmux::SessionStatus::Missing) => {}
         Err(error) => {
             let identity = exact_reconstruction(&saved.identity, &origin).ok_or(error)?;
             return Ok(RecreatedWorkspace {
-                identity, issues: vec!["Reused a tmux session previously recreated from this snapshot; left it running".into()],
+                identity, issues: vec!["Reused a tmux session previously recreated from this snapshot; left it running".into()], deferred: Vec::new(),
             });
         }
     }
@@ -566,6 +623,7 @@ fn restore_with(
             return Err(error);
         }
     };
+    let mut deferred = Vec::new();
     for (window, pane, id) in starts {
         let (cwd, argv, qualification) = pane_arguments(&pane.restore);
         if let Some(note) = qualification {
@@ -574,6 +632,13 @@ fn restore_with(
         // Keep the rebuilt pane address even if the process immediately exits.
         if let Err(error) = call(&["set-option", "-p", "-t", &id, "remain-on-exit", "on"]) {
             issues.push(format!("Window {window}, pane {}: {error}", pane.index));
+            continue;
+        }
+        if has_viewer {
+            match call(&["respawn-pane", "-k", "-t", &id, "/bin/true"]) {
+                Ok(_) => deferred.push(DeferredPane { id, cwd, argv }),
+                Err(error) => issues.push(format!("Window {window}, pane {}: {error}", pane.index)),
+            }
             continue;
         }
         let mut args = vec!["respawn-pane", "-k", "-t", &id, "-c", cwd.as_str()];
@@ -595,6 +660,7 @@ fn restore_with(
     Ok(RecreatedWorkspace {
         identity,
         issues,
+        deferred,
     })
 }
 
@@ -823,6 +889,7 @@ mod tests {
                 &saved,
                 &mut SharedWindows::new(),
                 Some("/dev/null"),
+                false,
                 |_| unreachable!()
             )
             .unwrap_err()
@@ -844,6 +911,7 @@ mod tests {
             &saved,
             &mut SharedWindows::new(),
             Some(config),
+            false,
             replay,
         )
         .unwrap();
@@ -904,10 +972,65 @@ mod tests {
             &saved,
             &mut SharedWindows::new(),
             Some("/dev/null"),
+            false,
             |_| unreachable!(),
         )
         .unwrap();
         assert!(tmux::same_session(&restored.identity, &reused.identity));
 
+        const PALETTE: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/tmux_workspace_palette.py"
+        );
+        let probe = |_: &TmuxPaneRestore| {
+            (
+                cwd.into(),
+                ["python3", PALETTE, "probe", cwd]
+                    .map(String::from)
+                    .to_vec(),
+                None,
+            )
+        };
+        let count = saved
+            .windows
+            .iter()
+            .map(|window| window.panes.len())
+            .sum::<usize>();
+        stop();
+        let mut restored =
+            restore_with(&saved, &mut SharedWindows::new(), Some(config), true, probe).unwrap();
+        assert_eq!(restored.deferred.len(), count);
+        let viewer = Command::new("python3")
+            .args([
+                PALETTE,
+                "view",
+                cwd,
+                socket.to_str().unwrap(),
+                &count.to_string(),
+            ])
+            .env("TERM", "xterm-256color")
+            .env_remove("TMUX")
+            .spawn()
+            .unwrap();
+        start_viewed_programs(std::slice::from_mut(&mut restored), Duration::from_secs(5));
+        assert!(viewer.wait_with_output().unwrap().status.success());
+        assert!(restored.issues.is_empty(), "{:?}", restored.issues);
+
+        stop();
+        let mut unviewed = restore_with(
+            &saved,
+            &mut SharedWindows::new(),
+            Some(config),
+            true,
+            replay,
+        )
+        .unwrap();
+        start_viewed_programs(
+            std::slice::from_mut(&mut unviewed),
+            Duration::from_millis(200),
+        );
+        assert!(unviewed.deferred.is_empty());
+        assert_eq!(unviewed.issues.len(), 1, "{:?}", unviewed.issues);
+        assert!(unviewed.issues[0].contains("before timeout"));
     }
 }
