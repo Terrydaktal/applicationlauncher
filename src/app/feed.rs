@@ -431,7 +431,12 @@ impl App {
 
     pub(super) fn admit_ready_window_rows(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
-        if self.window_list.admit_ready(now) {
+        let ordering = super::window_list::OrderingEvidence {
+            recent_first: self.order_windows_by_last_activation,
+            activation_feed: self.use_kwin_window_feed,
+            searching: !self.search_query.trim().is_empty(),
+        };
+        if self.window_list.admit_ready(&self.windows, ordering, now) {
             self.schedule_window_search_refresh();
             self.flush_pending_window_search_refresh();
         }
