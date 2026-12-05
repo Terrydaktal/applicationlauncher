@@ -1547,6 +1547,7 @@ mod tests {
                 kind: "codex".into(),
                 safe_arguments: vec!["--dangerously-bypass-approvals-and-sandbox".into()],
                 agent: None,
+                job: None,
             }),
             ..Default::default()
         };

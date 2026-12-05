@@ -92,6 +92,41 @@ pub(super) fn snapshot(
         direct.push(pid);
     }
     let panes = super::tmux::refresh_snapshot_panes(entries);
+    let windows = entries
+        .iter()
+        .map(|(window, _)| window.clone())
+        .collect::<Vec<_>>();
+    let mut viewers = std::collections::HashMap::new();
+    for (index, (_, entry)) in entries.iter_mut().enumerate() {
+        if let Some(pane) = entry.tmux_pane.as_mut() {
+            if pane.kind == "unsupported" {
+                pane.job = panes[index].and_then(|pid| {
+                    super::jobs::capture(pid, std::path::Path::new(&pane.cwd), &windows)
+                });
+                if let Some(job) = &pane.job
+                    && let Some(id) = job.companion()
+                {
+                    viewers.insert(id.to_owned(), job.clone());
+                }
+            }
+        } else if entry.terminal_kind.as_deref() == Some("unsupported") {
+            entry.job = direct[index]
+                .zip(entry.cwd.as_deref())
+                .and_then(|(pid, cwd)| {
+                    super::jobs::capture(pid, std::path::Path::new(cwd), &windows)
+                });
+            if let Some(job) = &entry.job
+                && let Some(id) = job.companion()
+            {
+                viewers.insert(id.to_owned(), job.clone());
+            }
+        }
+    }
+    for (window, entry) in entries.iter_mut() {
+        if let Some(job) = viewers.remove(&window.id) {
+            entry.job = Some(job);
+        }
+    }
     let captures = inspect(
         entries
             .iter_mut()
@@ -136,6 +171,15 @@ pub(super) fn snapshot(
                     pane.restore.agent = Some(SavedAgent::Unavailable);
                     Some((index, pane.process?, pane.restore.kind.as_str()))
                 } else {
+                    if pane.restore.kind == "unsupported" {
+                        pane.restore.job = pane.process.and_then(|pid| {
+                            super::jobs::capture(
+                                pid,
+                                std::path::Path::new(&pane.restore.cwd),
+                                &windows,
+                            )
+                        });
+                    }
                     None
                 }
             }),
@@ -168,8 +212,17 @@ mod tests {
             .collect();
         let inventory = snapshot(&mut entries);
         let mut counts = std::collections::BTreeMap::new();
+        let mut jobs = 0;
         let mut missing_layouts = 0;
         for (window, restore) in entries {
+            if let Some(job) = &restore.job
+                && let Some(cwd) = &restore.cwd
+            {
+                job.argv(std::path::Path::new(cwd)).unwrap_or_else(|err| {
+                    panic!("Unusable terminal recipe for PID {}: {err}", window.pid)
+                });
+                jobs += 1;
+            }
             if let Some(saved) = &restore.tmux_session
                 && !inventory
                     .iter()
@@ -190,13 +243,14 @@ mod tests {
                     "unverified agent"
                 }
                 None if restore.tmux_session.is_some() => "other tmux",
+                None if restore.job.is_some() => "terminal job",
                 None => restore.terminal_kind.as_deref().unwrap_or("unknown"),
             };
             *counts.entry(kind.to_owned()).or_insert(0) += 1;
         }
         eprintln!("Terminal snapshot coverage: {counts:?}");
         eprintln!(
-            "Missing attached tmux layouts: {missing_layouts}"
+            "Verified terminal job recipes: {jobs}; missing attached tmux layouts: {missing_layouts}"
         );
         eprintln!(
             "tmux workspace coverage: {} sessions, {} windows",

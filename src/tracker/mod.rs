@@ -2,6 +2,7 @@ pub(crate) use crate::lifecycle::application_update;
 mod client;
 mod database;
 mod install;
+mod jobs;
 mod model;
 mod restore;
 mod restore_capture;

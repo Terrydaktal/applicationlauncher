@@ -518,6 +518,7 @@ pub(super) fn parse_pane_with_process(text: &str) -> Option<(TmuxPaneRestore, i3
                 Vec::new()
             },
             agent: None,
+            job: None,
         },
         program_pid,
     ))
@@ -1313,6 +1314,7 @@ mod tests {
                 "some untrusted prompt; touch /tmp/never-run".into(),
             ],
             agent: None,
+            job: None,
         };
         let arguments = recreate_arguments(&session(), Some(&pane), Path::new(&pane.cwd)).unwrap();
         assert_eq!(
@@ -1675,6 +1677,7 @@ mod tests {
             kind: "htop".into(),
             safe_arguments: Vec::new(),
             agent: None,
+            job: None,
         };
         let arguments = recreate_arguments(&saved, Some(&pane), &server.directory).unwrap();
         let client = control_client(&server.program, &arguments);

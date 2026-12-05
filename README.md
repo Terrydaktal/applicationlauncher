@@ -309,6 +309,15 @@ can use the directory recorded by that exact conversation; otherwise it
 opens a shell and reports the missing directory. Older records without
 agent identities retain their legacy resume recipe.
 
+Recognised terminal jobs include `npm run dev`, `lsyncd` using an explicit
+configuration file, the uv-backed `whisper_service.py`, and
+`remote-viewer` on a local SPICE socket. The launcher checks inputs again,
+does not install dependencies or start VMs, and never replays arbitrary
+command lines. A viewer created from a terminal recipe is not launched a
+second time through its desktop entry. Missing prerequisites or failed
+layout steps are reported; reopening a program is not a guarantee that
+its network service or external backend is ready.
+
 ## Settings, commands and local data
 
 Open Settings with `F10` or the gear button.

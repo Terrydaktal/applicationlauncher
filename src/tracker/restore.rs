@@ -235,6 +235,41 @@ fn prepare_restore_specs_with_refusals(
             });
             continue;
         }
+        if restore.terminal_kind.is_none()
+            && restore
+                .job
+                .as_ref()
+                .and_then(super::jobs::SavedTerminalJob::companion)
+                == Some(wanted.id.as_str())
+            && specs.iter().any(|(_, other)| {
+                other.terminal_kind.is_some()
+                    && other
+                        .job
+                        .as_ref()
+                        .or_else(|| other.tmux_pane.as_ref()?.job.as_ref())
+                        .is_some_and(|job| job.companion() == Some(wanted.id.as_str()))
+            })
+        {
+            report.outcomes.push(WindowRestoreOutcome {
+                title: wanted.title.clone(),
+                saved_window_id: wanted.id.clone(),
+                status: RestoreOutcomeStatus::Pending,
+                restored_window_id: None,
+                detail:
+                    "Waiting for the viewer's saved terminal job, not launching a second viewer"
+                        .into(),
+            });
+            pending.push(PendingRestore {
+                wanted: wanted.clone(),
+                restore: restore.clone(),
+                outcome_index,
+                expected_window_id: None,
+                launched: true,
+                allow_recreated_tmux: false,
+                partial_note: None,
+            });
+            continue;
+        }
         match launch(restore) {
             Ok((allow_recreated_tmux, partial_note)) => {
                 report.launched += 1;
@@ -313,14 +348,16 @@ pub(crate) fn assign_pending_windows(
             if item.launched
                 && restore.tmux_session.is_none()
                 && (missing_directory
-                    || restore
-                        .terminal_kind
-                        .as_deref()
-                        .is_some_and(|kind| shell_fallback(kind, restore.agent.as_ref())))
+                    || (restore.job.is_none()
+                        && restore
+                            .terminal_kind
+                            .as_deref()
+                            .is_some_and(|kind| shell_fallback(kind, restore.agent.as_ref()))))
             {
                 restore.terminal_kind = Some("shell".into());
                 restore.executable = None;
                 restore.agent = None;
+                restore.job = None;
                 if restore
                     .cwd
                     .as_deref()
@@ -375,6 +412,23 @@ fn assign_windows(
             ));
         for (index, capture) in captures {
             current_restores[index].agent = Some(capture.agent);
+        }
+    }
+    if specs.iter().any(|(_, saved)| saved.job.is_some()) {
+        for (index, saved) in current_restores.iter_mut().enumerate() {
+            let subject = if saved.terminal_kind.as_deref() == Some("unsupported") {
+                foreground[index].zip(saved.cwd.as_ref().map(PathBuf::from))
+            } else if current[index].class == "remote-viewer" {
+                let pid = current[index].pid;
+                std::fs::read_link(format!("/proc/{pid}/cwd"))
+                    .ok()
+                    .map(|cwd| (pid, cwd))
+            } else {
+                None
+            };
+            if let Some((pid, cwd)) = subject {
+                saved.job = super::jobs::capture(pid, &cwd, current);
+            }
         }
     }
     for (spec_index, (wanted, restore)) in specs.iter().enumerate() {
@@ -450,6 +504,14 @@ fn window_match_score(
     }
     if let Some(id) = exact_agent_id(restore.agent.as_ref())
         && exact_agent_id(current_restore.agent.as_ref()) != Some(id)
+    {
+        return None;
+    }
+    if let Some(job) = &restore.job
+        && !current_restore
+            .job
+            .as_ref()
+            .is_some_and(|current| job.same_job(current))
     {
         return None;
     }
@@ -1266,6 +1328,8 @@ fn terminal_launch_plan(
         restore_directory(restore.cwd.as_deref(), restore.agent.as_ref());
     let exact = if missing_directory {
         None
+    } else if let Some(job) = &restore.job {
+        Some(job.argv(&cwd).map_err(invalid_agent)?)
     } else {
         agent_arguments(kind, restore.agent.as_ref(), &cwd, &restore.safe_arguments)?
     };
@@ -1345,8 +1409,12 @@ pub(super) fn workspace_pane_arguments(
     if missing {
         return (directory, shell(), adjustment);
     }
-    let exact = agent_arguments(&pane.kind, pane.agent.as_ref(), &cwd, &pane.safe_arguments)
-        .map_err(|err| err.detail);
+    let exact = if let Some(job) = &pane.job {
+        job.argv(&cwd).map(Some)
+    } else {
+        agent_arguments(&pane.kind, pane.agent.as_ref(), &cwd, &pane.safe_arguments)
+            .map_err(|err| err.detail)
+    };
     match exact {
         Ok(Some(command)) => {
             let mut argv = ["fish", "-lc", AGENT_RETURN_TO_FISH, "--"]
@@ -1550,12 +1618,16 @@ fn tmux_terminal_launch_plan(restore: &RestoreSpec) -> Result<LaunchPlan, Launch
                 };
                 let mut exact = None;
                 if let Some(pane) = pane {
-                    exact = agent_arguments(
-                        &pane.kind,
-                        pane.agent.as_ref(),
-                        &pane_cwd,
-                        &pane.safe_arguments,
-                    )?;
+                    exact = if let Some(job) = &pane.job {
+                        Some(job.argv(&pane_cwd).map_err(invalid_agent)?)
+                    } else {
+                        agent_arguments(
+                            &pane.kind,
+                            pane.agent.as_ref(),
+                            &pane_cwd,
+                            &pane.safe_arguments,
+                        )?
+                    };
                     if exact.is_some() {
                         required_executable("bash")?;
                     } else if !shell_fallback(&pane.kind, pane.agent.as_ref()) {
@@ -1597,7 +1669,7 @@ fn tmux_terminal_launch_plan(restore: &RestoreSpec) -> Result<LaunchPlan, Launch
             Some("The saved snapshot has no tmux pane details; the named session was opened, but its previous program could not be recovered or verified".into())
         } else if recreates_tmux
             && restore.tmux_pane.as_ref().is_some_and(|pane| {
-                shell_fallback(&pane.kind, pane.agent.as_ref())
+                pane.job.is_none() && shell_fallback(&pane.kind, pane.agent.as_ref())
             })
         {
             Some("The saved tmux pane's program or exact conversation could not be verified; opened a shell without replaying it".into())

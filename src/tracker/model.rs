@@ -183,6 +183,8 @@ pub struct TmuxPaneRestore {
     pub safe_arguments: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<SavedAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<super::jobs::SavedTerminalJob>,
 }
 
 /// A snapshot stores only typed conversation identity and supported launch options.
@@ -239,6 +241,8 @@ pub struct RestoreSpec {
     pub tmux_pane: Option<TmuxPaneRestore>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<SavedAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<super::jobs::SavedTerminalJob>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminal_tabs: Vec<TerminalTabRestore>,
 }
@@ -425,6 +429,7 @@ pub(super) fn infer_restore_spec_with_process(
             tmux_session,
             tmux_pane,
             agent: None,
+            job: None,
             terminal_tabs: Vec::new(),
         },
         foreground,
@@ -802,6 +807,7 @@ mod tests {
                 kind: "codex".into(),
                 safe_arguments: Vec::new(),
                 agent: None,
+                job: None,
             }),
             ..Default::default()
         };
