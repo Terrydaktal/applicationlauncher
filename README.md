@@ -787,10 +787,11 @@ diagnostics, and [Architecture](#architecture-and-project-layout) for the regula
 
 ## Playback indicators and Firefox integration
 
-A playback waveform around an app or window icon means that the launcher
-measured sound from a corresponding playback stream. It is not an animation
-based on the volume slider. When there is sound but its window is ambiguous,
-the app tile can show the waveform without marking every window for that app.
+A blue waveform around an app or window icon means the launcher measured
+sound from a corresponding playback stream. A muted stream that the sound
+server still reports as running shows a red pulse instead. When the owning
+window is ambiguous, the app tile can show playback without marking every
+window for that app.
 Mute and volume actions operate on playback streams, not on individual tabs.
 
 ### What is measured
@@ -798,8 +799,9 @@ Mute and volume actions operate on playback streams, not on individual tabs.
 The audio worker monitors individual sink inputs through PulseAudio or
 `pipewire-pulse`. It uses output monitors only: it does not record the
 microphone or fall back to the system's default recording source. Samples are
-discarded after analysis. The GUI gets levels, not audio samples. Silence,
-mute, corking and stale samples clear the indicator.
+discarded after analysis. The GUI gets levels, not audio samples. The red
+pulse indicates muted playback status, not measured sound. Paused streams
+reported as corked and stale audio data clear the indicator.
 
 A background matcher ties streams to their owning apps and windows.
 Browser audio helpers can be attributed to their browser process, but a

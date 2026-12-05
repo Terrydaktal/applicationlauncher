@@ -397,7 +397,7 @@ fn live_playback_monitor_probe() {
         .inputs
         .values()
         .filter(|input| {
-            sink_input_can_visualize(&input.metadata) && engine.outputs.contains_key(&input.sink)
+            sink_input_can_sample(&input.metadata) && engine.outputs.contains_key(&input.sink)
         })
         .count();
     assert_eq!(

@@ -487,6 +487,9 @@ impl eframe::App for App {
         }
         if let Some(update) = self.audio_inbox.take_latest(ctx) {
             let metadata_changed = !Arc::ptr_eq(&self.cached_sink_inputs, &update.sink_inputs);
+            if metadata_changed || self.last_audio_update.elapsed() >= STALE_AUDIO_UPDATE {
+                self.muted_audio_sinks = muted_playback_sinks(&update.sink_inputs);
+            }
             self.cached_sink_inputs = update.sink_inputs;
             self.last_audio_update = update.captured_at;
             self.audio_visualizations = update.visualizations;
@@ -496,13 +499,14 @@ impl eframe::App for App {
                 self.refresh_window_audio_cache();
             }
         }
-        if self.last_audio_update.elapsed() > STALE_AUDIO_UPDATE {
+        if self.last_audio_update.elapsed() >= STALE_AUDIO_UPDATE {
             self.audio_visualizations.clear();
+            self.muted_audio_sinks.clear();
         }
-        self.has_active_audio = !self.audio_visualizations.is_empty();
+        self.has_active_audio =
+            !self.audio_visualizations.is_empty() || !self.muted_audio_sinks.is_empty();
         if self.has_active_audio {
-            // A dead worker must not leave a permanently animated icon. New measured
-            // bands request their own repaints; there is no synthetic animation timer.
+            // A stopped worker must not leave a permanently animated icon.
             ctx.request_repaint_after(
                 STALE_AUDIO_UPDATE.saturating_sub(self.last_audio_update.elapsed()),
             );
@@ -1288,7 +1292,7 @@ impl eframe::App for App {
                                                 let audio_level = self
                                                     .app_audio_sinks
                                                     .get(&app.desktop_file_path)
-                                                    .and_then(|indices| visualization_for_sinks(indices, &self.audio_visualizations));
+                                                    .and_then(|indices| playback_indicator_for_sinks(indices, &self.audio_visualizations, &self.muted_audio_sinks));
 
                                         let (rect, response) = ui.allocate_exact_size(
                                             egui::vec2(tile_size, tile_size),
@@ -1636,7 +1640,7 @@ impl eframe::App for App {
                                                 let audio_level = self
                                                     .app_audio_sinks
                                                     .get(&app.desktop_file_path)
-                                                    .and_then(|indices| visualization_for_sinks(indices, &self.audio_visualizations));
+                                                    .and_then(|indices| playback_indicator_for_sinks(indices, &self.audio_visualizations, &self.muted_audio_sinks));
 
 		                                            // Icon render
                                                 let (icon_rect, _) = child_ui.allocate_exact_size(
@@ -1869,7 +1873,7 @@ impl eframe::App for App {
                                                         .window_audio_cache
                                                         .visualization_sinks
                                                         .get(&win.id)
-                                                        .and_then(|indices| visualization_for_sinks(indices, &self.audio_visualizations));
+                                                        .and_then(|indices| playback_indicator_for_sinks(indices, &self.audio_visualizations, &self.muted_audio_sinks));
 
 		                                            // Icon render
                                                 let (icon_rect, _) = child_ui.allocate_exact_size(
@@ -2313,7 +2317,7 @@ impl eframe::App for App {
                                                                     let audio_level = self
                                                                         .app_audio_sinks
                                                                         .get(&app.desktop_file_path)
-                                                                        .and_then(|indices| visualization_for_sinks(indices, &self.audio_visualizations));
+                                                                        .and_then(|indices| playback_indicator_for_sinks(indices, &self.audio_visualizations, &self.muted_audio_sinks));
 		                                                            let is_selected = self.active_pane == ActivePane::Apps
 	                                                                && index == self.side_panel_selected_index;
                                                             let (rect, response) = ui.allocate_exact_size(
@@ -2478,7 +2482,7 @@ impl eframe::App for App {
                                                             let audio_level = self
                                                                 .app_audio_sinks
                                                                 .get(&app.desktop_file_path)
-                                                                .and_then(|indices| visualization_for_sinks(indices, &self.audio_visualizations));
+                                                                .and_then(|indices| playback_indicator_for_sinks(indices, &self.audio_visualizations, &self.muted_audio_sinks));
 		                                                        let (rect, response) = ui.allocate_exact_size(
                                                             egui::vec2(ui.available_width(), app_row_height),
                                                             helpers::application_item_sense(is_pinned),

@@ -2,7 +2,7 @@
 //! mixed-output fallback, sample storage, GUI-thread I/O or growing event queue.
 
 use super::analysis::{Analyzer, FRAME_BYTES, SAMPLE_RATE};
-use super::sink_input_can_visualize;
+use super::sink_input_can_sample;
 use crate::models::{AudioCacheUpdate, PactlSinkInput, PactlVolumeChannel};
 use eframe::egui;
 use std::cell::RefCell;
@@ -545,7 +545,7 @@ impl Engine {
             let same_target = !discovery.invalidate_all
                 && !discovery.invalidated.contains(index)
                 && self.inputs.get(index).is_some_and(|input| {
-                    sink_input_can_visualize(&input.metadata)
+                    sink_input_can_sample(&input.metadata)
                         && input.client == tap.client
                         && input.metadata.properties.get("object.serial") == tap.serial.as_ref()
                         && self.outputs.get(&input.sink) == Some(&tap.output)
@@ -573,7 +573,7 @@ impl Engine {
             if self.taps.contains_key(index)
                 || discovery.invalidate_all
                 || discovery.invalidated.contains(index)
-                || !sink_input_can_visualize(&input.metadata)
+                || !sink_input_can_sample(&input.metadata)
                 || self
                     .retry_at
                     .get(index)
@@ -966,15 +966,16 @@ mod tests {
             )
             .is_none()
         );
-        for (corked, mute) in [(true, false), (false, true)] {
-            sinks[0].corked = corked;
-            sinks[0].mute = mute;
-            assert!(
-                crate::audio::build_window_audio_cache(&[window.clone()], &sinks)
-                    .visualization_sinks
-                    .is_empty()
-            );
-        }
+        sinks[0].mute = true;
+        assert!(!sink_input_can_sample(&sinks[0]));
+        let cache = crate::audio::build_window_audio_cache(&[window.clone()], &sinks);
+        assert_eq!(cache.visualization_sinks[&window.id], [24355]);
+        sinks[0].corked = true;
+        assert!(
+            crate::audio::build_window_audio_cache(&[window], &sinks)
+                .visualization_sinks
+                .is_empty()
+        );
     }
 
     #[test]

@@ -408,10 +408,10 @@ mod tests {
     }
 
     #[test]
-    fn mute_and_foreign_pid_never_become_bridge_playback() {
+    fn mixer_mute_preserves_the_bridge_owner_but_foreign_pids_are_not_attributed() {
         let mut sink = firefox_sink(7, 100);
         sink.mute = true;
-        assert!(routed(process(), &[sink]).visualization_sinks.is_empty());
+        assert_eq!(routed(process(), &[sink]).visualization_sinks["music"], [7]);
         assert!(
             routed(process(), &[firefox_sink(7, 101)])
                 .visualization_sinks
