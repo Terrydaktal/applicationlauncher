@@ -67,20 +67,22 @@ optional. None is required to use the launcher as a window switcher.
 
 ### Prepare the source workspace
 
-The committed Cargo manifest uses sibling checkouts:
+The committed Cargo manifest uses this checkout layout:
 
 ```text
 workspace/
-  applicationlauncher/
   fuzzy-rank/
-  program-metadata/
+  application/
+    applicationlauncher/
+    program-metadata/
 ```
 
 From `workspace/`, clone the repositories available on GitHub:
 
 ```sh
-git clone https://github.com/Terrydaktal/applicationlauncher.git
 git clone https://github.com/Terrydaktal/fuzzy-rank.git
+mkdir -p application
+git clone https://github.com/Terrydaktal/applicationlauncher.git application/applicationlauncher
 ```
 
 You also need a compatible `program-metadata` checkout at the path shown. It is
@@ -88,9 +90,8 @@ not bundled here, and this project does not provide a public clone URL for it.
 Without access to that checkout, a clean build cannot proceed. Progs uses the
 same library, but the Progs GUI does not have to be installed or running.
 
-If you relocated the repositories, use the paths in your `Cargo.toml` for the
-build. The launcher wrapper's dependency freshness checks use the sibling
-layout above.
+If you relocate the repositories, update the paths in `Cargo.toml`, `build.rs`,
+and the launcher wrapper's dependency freshness checks to match.
 
 ### Build and start
 

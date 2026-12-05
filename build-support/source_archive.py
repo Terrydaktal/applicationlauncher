@@ -2,12 +2,14 @@
 import argparse
 import gzip
 import hashlib
+import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -16,17 +18,24 @@ MAX_SOURCE_BYTES = 512 * 1024 * 1024
 
 
 def archive(binary, directory):
+    spec = importlib.util.spec_from_file_location("minimal_workspace", Path(__file__).with_name("minimal_workspace.py"))
+    workspace = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(workspace)
+    packages = {ROOT.name: ROOT, **{name: package for name, (_, package) in workspace.local_dependencies(ROOT).items()}}
     identity = json.loads(subprocess.check_output([str(binary), "--build-info"], timeout=5))
     entries = []
     total = 0
     for item in identity["source_inputs"]:
         path = (ROOT / item["path"]).resolve()
-        if not any(path.is_relative_to(ROOT.parent / name) for name in (ROOT.name, "program-metadata", "fuzzy-rank")):
+        owner = next(((name, package) for name, package in packages.items() if path.is_relative_to(package)), None)
+        if owner is None:
             raise ValueError("Compile input is outside the declared source closure")
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != item["sha256"]:
             raise ValueError(f"Compile input changed after linking: {item['path']}; rebuild before archiving")
-        entries.append(("source/" + str(path.relative_to(ROOT.parent)), data))
+        name, package = owner
+        entries.append((f"source/{name}/{path.relative_to(package)}", data))
         total += len(data)
         if total > MAX_SOURCE_BYTES or len(entries) > 8192:
             raise ValueError("Source archive exceeded the declared input budget")
