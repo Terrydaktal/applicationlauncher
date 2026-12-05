@@ -270,7 +270,15 @@ fn prepare_restore_specs_with_refusals(
             });
             continue;
         }
-        match launch(restore) {
+        let legacy_desktop =
+            if restore.desktop_file.is_none() && wanted.class.eq_ignore_ascii_case("Tor Browser") {
+                let mut spec = restore.clone();
+                spec.desktop_file = super::model::restore_desktop_file(wanted);
+                Some(spec)
+            } else {
+                None
+            };
+        match launch(legacy_desktop.as_ref().unwrap_or(restore)) {
             Ok((allow_recreated_tmux, partial_note)) => {
                 report.launched += 1;
                 report.outcomes.push(WindowRestoreOutcome {

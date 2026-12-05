@@ -307,7 +307,8 @@ New snapshots capture exact Codex, agy and supported Pi identities for
 direct terminals and tmux panes. When a Codex directory is missing, restore
 can use the directory recorded by that exact conversation; otherwise it
 opens a shell and reports the missing directory. Older records without
-agent identities retain their legacy resume recipe.
+agent identities retain their legacy resume recipe. The bundled Tor Browser
+desktop entry can relaunch a Tor window without bypassing its launcher.
 
 Recognised terminal jobs include `npm run dev`, `lsyncd` using an explicit
 configuration file, the uv-backed `whisper_service.py`, and

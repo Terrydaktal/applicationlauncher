@@ -413,8 +413,7 @@ pub(super) fn infer_restore_spec_with_process(
     (
         RestoreSpec {
             app_key: key,
-            desktop_file: (!window.desktop_file_name.trim().is_empty())
-                .then(|| window.desktop_file_name.clone()),
+            desktop_file: restore_desktop_file(window),
             executable: process.as_ref().and_then(|details| details.2.clone()),
             cwd: process
                 .as_ref()
@@ -434,6 +433,16 @@ pub(super) fn infer_restore_spec_with_process(
         },
         foreground,
     )
+}
+
+pub(super) fn restore_desktop_file(window: &TrackedWindow) -> Option<String> {
+    if !window.desktop_file_name.trim().is_empty() {
+        Some(window.desktop_file_name.clone())
+    } else if window.class.eq_ignore_ascii_case("Tor Browser") {
+        Some("org.torproject.torbrowser-launcher.desktop".into())
+    } else {
+        None
+    }
 }
 
 pub(crate) fn refresh_live_restore_spec(
