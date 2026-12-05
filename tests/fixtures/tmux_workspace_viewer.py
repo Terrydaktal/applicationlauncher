@@ -5,6 +5,7 @@ import pty
 import signal
 import subprocess
 import sys
+import termios
 import time
 
 
@@ -33,6 +34,18 @@ def main():
             return client.isdecimal() and os.tcgetpgrp(master) == int(client) != shell
 
         wait_for(attached)
+        query("select-window", "-t", "workspace:0")
+        for rows, columns in [(59, 117), (43, 125)]:
+            termios.tcsetwinsize(master, (rows, columns))
+
+            def resized():
+                """the inherited window to follow viewer resizes"""
+                return query("display-message", "-p", "-t", "workspace:0",
+                             "#{window_width}x#{window_height}") == f"{columns}x{rows}"
+
+            wait_for(resized)
+            assert query("display-message", "-p", "-t", "workspace:3",
+                         "#{window_width}x#{window_height}") == "86x95"
         query("detach-client", "-s", "workspace")
         wait_for(lambda: os.tcgetpgrp(master) == shell)
     finally:

@@ -303,7 +303,10 @@ it without replaying its jobs. Linked windows can share a reconstructed
 window; original session-group membership, scrollback, unsaved state and
 remote tmux behind SSH are not replayed.
 
-The attached tmux client owns the viewer's foreground tty
+During reconstruction the saved dimensions are used to rebuild the pane layout.
+Afterwards, each window inherits the global tmux sizing policy unless it had
+an explicit override (including `manual`). Snapshots predating this field
+inherit the policy. The attached tmux client owns the viewer's foreground tty
 so XFCE can route image paste to the active Codex pane; detaching returns to Fish.
 
 New snapshots capture exact Codex, agy and supported Pi identities for

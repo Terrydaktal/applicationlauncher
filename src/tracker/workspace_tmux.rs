@@ -36,6 +36,9 @@ pub struct SavedTmuxWindow {
     layout: String,
     width: u32,
     height: u32,
+    /// None inherits the server's global window option (also for older snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_size_override: Option<String>,
     zoomed: bool,
     pub panes: Vec<SavedTmuxPane>,
 }
@@ -215,11 +218,27 @@ fn capture_windows(socket: &Path, session: &str) -> Option<Vec<SavedTmuxWindow>>
     if !(1..=MAX_PANES).contains(&count) {
         return None;
     }
-    let inventory = command(socket, false, &["list-panes", "-s", "-t", session, "-F",
-        "#{window_id}\t#{pane_index}\t#{pane_active}\t#{pane_pid}\t#{pane_current_path}\t#{pane_current_command}"]).ok()?;
-    let rows = inventory.lines();
+    // Batch option queries with the pane inventory. #{window-size} alone
+    // cannot distinguish a local override equal to the inherited value.
+    let mut args = Vec::new();
+    for row in windows.lines() {
+        let id = row.split_once('\t')?.0;
+        if !numeric_id(id, '@') {
+            return None;
+        }
+        args.extend(["show-options", "-Aw", "-t", id, "window-size", ";"]);
+    }
+    args.extend(["list-panes", "-s", "-t", session, "-F",
+        "#{window_id}\t#{pane_index}\t#{pane_active}\t#{pane_pid}\t#{pane_current_path}\t#{pane_current_command}"]);
+    let inventory = command(socket, false, &args).ok()?;
+    let mut rows = inventory.lines();
+    let policies: Vec<_> = rows
+        .by_ref()
+        .take(count)
+        .map(parse_window_size)
+        .collect::<Option<_>>()?;
     let mut by_window: HashMap<&str, Vec<SavedTmuxPane>> = HashMap::new();
-    if rows.clone().count() > MAX_PANES {
+    if policies.len() != count || rows.clone().count() > MAX_PANES {
         return None;
     }
     for row in rows {
@@ -247,7 +266,8 @@ fn capture_windows(socket: &Path, session: &str) -> Option<Vec<SavedTmuxWindow>>
     }
     let capture = windows
         .lines()
-        .map(|row| {
+        .zip(policies)
+        .map(|(row, window_size_override)| {
             let f = row.split('\t').collect::<Vec<_>>();
             if f.len() != 7 {
                 return None;
@@ -261,12 +281,26 @@ fn capture_windows(socket: &Path, session: &str) -> Option<Vec<SavedTmuxWindow>>
                 layout: f[3].into(),
                 width: f[4].parse().ok()?,
                 height: f[5].parse().ok()?,
+                window_size_override,
                 zoomed: f[6] == "1",
                 panes,
             })
         })
         .collect::<Option<Vec<_>>>()?;
     (!capture.is_empty() && by_window.is_empty()).then_some(capture)
+}
+
+fn valid_window_size(policy: &str) -> bool {
+    matches!(policy, "latest" | "smallest" | "largest" | "manual")
+}
+
+fn parse_window_size(row: &str) -> Option<Option<String>> {
+    let (option, policy) = row.split_once(' ')?;
+    match option {
+        "window-size*" => Some(None),
+        "window-size" if valid_window_size(policy) => Some(Some(policy.to_owned())),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -492,6 +526,14 @@ fn restore_with(
             if window.zoomed {
                 call(&["resize-pane", "-Z", "-t", &pane_ids[active]])?;
             }
+            // resize-window pins the window to manual. That is only a staging
+            // size for reconstructing the layout, not the viewer sizing policy.
+            match &window.window_size_override {
+                Some(policy) => {
+                    call(&["set-option", "-w", "-t", window_id, "window-size", policy])?
+                }
+                None => call(&["set-option", "-wu", "-t", window_id, "window-size"])?,
+            };
             linked.push((key, (socket_id, window_id.to_owned())));
             for (pane, id) in window.panes.iter().zip(pane_ids) {
                 starts.push((window.index, pane, id));
@@ -588,6 +630,10 @@ fn validate(saved: &SavedTmuxWorkspace) -> Result<(), String> {
                 .all(|byte| byte.is_ascii_hexdigit() || b"x,[]{}".contains(&byte))
             || !(2..=1000).contains(&window.width)
             || !(2..=1000).contains(&window.height)
+            || window
+                .window_size_override
+                .as_deref()
+                .is_some_and(|p| !valid_window_size(p))
             || window.panes.iter().filter(|pane| pane.active).count() != 1
             || !window.panes.iter().all(|pane| panes.insert(pane.index))
         {
@@ -606,6 +652,27 @@ fn numeric_id(id: &str, prefix: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_distinguishes_local_policies_from_inheritance() {
+        for value in ["manual", "smallest", "largest", "latest"] {
+            assert_eq!(
+                parse_window_size(&format!("window-size* {value}")),
+                Some(None)
+            );
+            assert_eq!(
+                parse_window_size(&format!("window-size {value}")),
+                Some(Some(value.into()))
+            );
+        }
+        assert_eq!(parse_window_size("window-size unknown"), None);
+        let legacy: SavedTmuxWindow = serde_json::from_value(serde_json::json!({
+            "source": "@0", "index": 0, "name": "old", "layout": "b25d,80x24,0,0,0",
+            "width": 80, "height": 24, "zoomed": false, "panes": []
+        }))
+        .unwrap();
+        assert_eq!(legacy.window_size_override, None);
+    }
 
     struct PrivateServer(PathBuf);
 
@@ -704,6 +771,34 @@ mod tests {
             &["resize-window", "-t", &target, "-x", "86", "-y", "95"],
         )
         .unwrap();
+        command(
+            &socket,
+            false,
+            &[
+                "new-window",
+                "-d",
+                "-t",
+                "workspace:4",
+                "-n",
+                "override",
+                PLACEHOLDER[0],
+                PLACEHOLDER[1],
+            ],
+        )
+        .unwrap();
+        command(
+            &socket,
+            false,
+            &[
+                "set-option",
+                "-w",
+                "-t",
+                "workspace:4",
+                "window-size",
+                "latest",
+            ],
+        )
+        .unwrap();
         let saved = SavedTmuxWorkspace {
             windows: capture_windows(&socket, &identity.session_id).unwrap(),
             identity,
@@ -757,9 +852,18 @@ mod tests {
         assert_eq!(
             captures
                 .iter()
-                .map(|window| (window.index, window.name.as_str(), window.panes.len()))
+                .map(|window| (
+                    window.index,
+                    window.name.as_str(),
+                    window.panes.len(),
+                    window.window_size_override.as_deref()
+                ))
                 .collect::<Vec<_>>(),
-            [(0, "first", 1), (3, "second", 2)]
+            [
+                (0, "first", 1, None),
+                (3, "second", 2, Some("manual")),
+                (4, "override", 1, Some("latest"))
+            ]
         );
         let selected = command(
             &socket,
