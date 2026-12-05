@@ -66,6 +66,24 @@ class CodexSessions(unittest.TestCase):
             with self.subTest(main_first=rows[0]["payload"]["id"] == self.root), self.opened_rollouts(rows) as saved:
                 self.assertEqual(worker.session_id(saved), self.root)
 
+    def test_cwd_index_fallback_requires_exact_matching_saved_rollout(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            rollout = directory / "rollout-exact.jsonl"
+            header = self.metadata(self.root)
+            header["payload"]["fixture_padding"] = "x" * 20_000
+            rollout.write_text(json.dumps(header) + "\n")
+            database = sqlite3.connect(directory / "state_5.sqlite")
+            database.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, rollout_path TEXT NOT NULL)")
+            database.execute("INSERT INTO threads VALUES (?, ?, ?)", (self.root, root, str(rollout)))
+            database.commit()
+            database.close()
+            with patch.object(worker, "read_limited", return_value=os.fsencode(f"CODEX_HOME={root}") + b"\0"):
+                self.assertEqual(worker.codex_index_directory({"pid": 42}, self.root), root)
+                rollout.write_text(json.dumps(self.metadata(self.other)) + "\n")
+                self.assertIsNone(worker.codex_index_directory({"pid": 42}, self.root))
+
     def test_verified_nested_children_and_duplicate_rollout_descriptors_are_not_main_sessions(self):
         rows = [self.metadata(self.root), self.metadata(self.root),
                 self.metadata(self.children[0], self.root), self.metadata(self.children[1], self.children[0])]
@@ -283,6 +301,16 @@ class PiSessions(unittest.TestCase):
         self.assertEqual(worker.pi_activity(self.saved, 8014), self.activity)
         with self.assertRaisesRegex(worker.Refused, "identity does not match"):
             worker.pi_activity(dict(self.saved, start=43), 8014)
+
+    def test_snapshot_uses_exact_pi_session_and_does_not_need_idle_children(self):
+        with patch.object(worker, "pi_plan", wraps=worker.pi_plan) as planning:
+            result = worker.snapshot_agents([[201, 42, "pi"], [201, 43, "pi"]])
+        self.assertEqual(result, [
+            {"cwd": str(self.cwd), "agent": {"kind": "pi", "id": self.session_id,
+             "file": str(self.session), "options": ["--reuse-existing", "--no-install", "--thinking", "xhigh"]}},
+            None,
+        ])
+        planning.assert_called_once_with(self.saved, require_idle=False)
 
     def test_pi_history_migration_requires_the_original_identity_and_same_inode(self):
         metadata = self.session.stat()

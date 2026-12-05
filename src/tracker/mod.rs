@@ -4,6 +4,7 @@ mod database;
 mod install;
 mod model;
 mod restore;
+mod restore_capture;
 mod service;
 mod terminal_upgrade;
 mod tmux;

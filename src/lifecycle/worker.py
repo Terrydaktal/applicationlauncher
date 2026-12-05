@@ -253,8 +253,13 @@ def rollout_session_identity(row):
 
 
 def session_id(saved):
+    return session_identity(saved)[0]
+
+
+def session_identity(saved):
     found = set()
     parents = {}
+    directories = {}
     arguments = saved["arguments"]
     for before, value in zip(arguments, arguments[1:]):
         if before == "resume":
@@ -276,12 +281,16 @@ def session_id(saved):
                 line = stream.readline(1024 * 1024 + 1)
             if len(line) > 1024 * 1024:
                 raise Refused(CODEX_SESSION_ERROR + "; rollout metadata exceeds its safety limit")
-            identity, parent = rollout_session_identity(json.loads(line))
+            header = json.loads(line)
+            identity, parent = rollout_session_identity(header)
             if identity in parents and parents[identity] != parent:
                 raise Refused(CODEX_SESSION_ERROR + "; conflicting rollout lineage")
             parents[identity] = parent
             if parent is None:
                 found.add(identity)
+                cwd = header["payload"].get("cwd")
+                if isinstance(cwd, str) and cwd.startswith("/") and "\0" not in cwd:
+                    directories.setdefault(identity, set()).add(cwd)
         except FileNotFoundError:
             continue
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -299,7 +308,47 @@ def session_id(saved):
                 raise Refused(CODEX_SESSION_ERROR + "; child-agent lineage is incomplete or unrelated")
             seen.add(identity)
             identity = parents[identity]
-    return root
+    choices = directories.get(root, set())
+    return root, next(iter(choices)) if len(choices) == 1 else None
+
+
+def codex_index_directory(saved, session):
+    # The first rollout header can still name a checkout moved since the
+    # conversation started. Consult the exact thread's index, not a --last search.
+    try:
+        import sqlite3
+    except ImportError:
+        return None
+    try:
+        key = b"CODEX_HOME="
+        environment = read_limited(f"/proc/{saved['pid']}/environ", 128 * 1024)
+        homes = [entry.removeprefix(key) for entry in environment.split(b"\0") if entry.startswith(key)]
+        if len(homes) > 1:
+            return None
+        home = Path(os.fsdecode(homes[0])) if homes else Path.home() / ".codex"
+        if not home.is_absolute():
+            return None
+        index = home / "state_5.sqlite"
+        metadata = index.lstat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_size > 512 * 1024 * 1024:
+            return None
+        database = sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, timeout=0.05)
+        try:
+            database.execute("PRAGMA query_only=ON")
+            row = database.execute("SELECT cwd, rollout_path FROM threads WHERE id = ?", (session,)).fetchone()
+        finally:
+            database.close()
+        if not row:
+            return None
+        cwd, rollout = map(Path, row)
+        if not cwd.is_absolute() or not cwd.is_dir() or not rollout.is_absolute():
+            return None
+        header, _ = owned_json(rollout, header=True, header_limit=1024 * 1024)
+        if rollout_session_identity(header) != (session, None):
+            return None
+        return str(cwd)
+    except (OSError, ValueError, TypeError, Refused, sqlite3.Error):
+        return None
 
 
 def codex_options(arguments):
@@ -335,7 +384,7 @@ def owned_directory(path):
         raise Refused(f"Unsafe Pi metadata directory: {path}")
 
 
-def owned_json(path, header=False, private=False):
+def owned_json(path, header=False, private=False, header_limit=16384):
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
         metadata = os.fstat(stream.fileno())
@@ -343,7 +392,7 @@ def owned_json(path, header=False, private=False):
                 or metadata.st_nlink != 1 or metadata.st_mode & 0o022
                 or (private and stat.S_IMODE(metadata.st_mode) != 0o600)):
             raise Refused("Unsafe Pi session/activity metadata")
-        limit = 16384 if header or private else 512 * 1024
+        limit = header_limit if header else 16384 if private else 512 * 1024
         data = stream.readline(limit + 1) if header else stream.read(limit + 1)
         if len(data) > limit:
             raise Refused("Pi session/activity metadata exceeds its safety limit")
@@ -2039,6 +2088,9 @@ def execute_locked(plan, system, directory):
 
 
 def main(arguments):
+    if len(arguments) == 2 and arguments[0] == "snapshot-agents":
+        print(json.dumps(snapshot_agents(json.loads(arguments[1]))))
+        return
     if len(arguments) != 2 or arguments[0] not in ("preview", "run"):
         raise Refused("Expected preview/run and a private daemon request path")
     path = Path(arguments[1])
@@ -2054,6 +2106,39 @@ def main(arguments):
     system = System()
     result = inspect(value, system) if arguments[0] == "preview" else execute(value, system, path.parent)
     print(json.dumps(result))
+
+
+def snapshot_agents(requests):
+    """Read only proven saved state; a running turn need not be interrupted to capture it."""
+    if not isinstance(requests, list) or len(requests) > 512:
+        raise Refused("Too many agent snapshot requests")
+    result = []
+    for pid, start, expected in requests:
+        try:
+            saved = process(pid)
+            if (saved["start"] != start or kind(saved) != expected
+                    or saved["tty"] <= 0 or saved["group"] != saved["foreground"]):
+                raise Refused("The agent's foreground identity changed")
+            if expected == "codex":
+                session, recorded_cwd = session_identity(saved)
+                if not recorded_cwd or not Path(recorded_cwd).is_dir():
+                    recorded_cwd = codex_index_directory(saved, session) or recorded_cwd
+                agent = dict(kind=expected, id=session, recorded_cwd=recorded_cwd)
+            elif expected == "agy":
+                agent = dict(kind=expected, id=agy_session(saved)["session_id"])
+            elif expected == "pi":
+                plan = pi_plan(saved, require_idle=False)
+                agent = dict(kind=expected, id=plan["session_id"], file=plan["session_file"],
+                             options=plan["argv"][1:-2])
+            else:
+                raise Refused("Unsupported agent")
+            current = process(pid)
+            if any(current[key] != saved[key] for key in ("image", "start", "cwd", "foreground", "group", "tty")):
+                raise Refused("The agent changed during the snapshot")
+            result.append(dict(cwd=saved["cwd"], agent=agent))
+        except (Refused, OSError, ValueError, KeyError):
+            result.append(None)
+    return result
 
 
 if __name__ == "__main__":

@@ -181,6 +181,28 @@ pub struct TmuxPaneRestore {
     pub kind: String,
     #[serde(default)]
     pub safe_arguments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<SavedAgent>,
+}
+
+/// A snapshot stores only typed conversation identity and supported launch options.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedAgent {
+    Codex {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recorded_cwd: Option<String>,
+    },
+    Agy {
+        id: String,
+    },
+    Pi {
+        id: String,
+        file: String,
+        options: Vec<String>,
+    },
+    Unavailable,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -215,6 +237,8 @@ pub struct RestoreSpec {
     pub tmux_session: Option<TmuxSession>,
     #[serde(default)]
     pub tmux_pane: Option<TmuxPaneRestore>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<SavedAgent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminal_tabs: Vec<TerminalTabRestore>,
 }
@@ -329,10 +353,18 @@ pub fn app_key(window: &TrackedWindow) -> String {
 }
 
 pub fn infer_restore_spec(window: &TrackedWindow) -> RestoreSpec {
+    infer_restore_spec_with_process(window).0
+}
+
+pub(super) fn infer_restore_spec_with_process(
+    window: &TrackedWindow,
+) -> (RestoreSpec, Option<i32>) {
     let key = app_key(window);
     let terminal = key.contains("terminal") || window.class.to_lowercase().contains("terminal");
     let title = window.title.to_lowercase();
-    let process = terminal.then(|| terminal_process_details(window.pid));
+    let process = terminal
+        .then(|| terminal_process_details(window.pid))
+        .flatten();
     let process_is_tmux = process
         .as_ref()
         .is_some_and(|details| terminal_process_matches(&details.0, details.2.as_deref(), "tmux"));
@@ -366,46 +398,35 @@ pub fn infer_restore_spec(window: &TrackedWindow) -> RestoreSpec {
             "tmux"
         } else if let Some((_, Some(remote_kind))) = ssh_invocation.as_ref() {
             remote_kind.as_str()
-        } else if title.contains("codex")
-            || terminal_process_matches(process_name, process_executable, "codex")
-        {
-            "codex"
-        } else if title.contains("agy")
-            || terminal_process_matches(process_name, process_executable, "agy")
-        {
-            "agy"
-        } else if title.contains("htop")
-            || terminal_process_matches(process_name, process_executable, "htop")
-        {
-            "htop"
-        } else if title.contains("nvtop")
-            || terminal_process_matches(process_name, process_executable, "nvtop")
-        {
-            "nvtop"
         } else {
-            "shell"
+            super::tmux::pane_program_kind(process_name, process_executable)
         }
         .to_string()
     });
-    RestoreSpec {
-        app_key: key,
-        desktop_file: (!window.desktop_file_name.trim().is_empty())
-            .then(|| window.desktop_file_name.clone()),
-        executable: process.as_ref().and_then(|details| details.2.clone()),
-        cwd: process
-            .as_ref()
-            .and_then(|details| details.1.clone())
-            .or_else(|| terminal.then(|| title_path_hint(&window.title)).flatten()),
-        terminal_kind,
-        safe_arguments: process
-            .as_ref()
-            .map(|details| codex_restore_arguments(&details.3))
-            .unwrap_or_default(),
-        ssh_arguments,
-        tmux_session,
-        tmux_pane,
-        terminal_tabs: Vec::new(),
-    }
+    let foreground = process.as_ref().map(|details| details.4);
+    (
+        RestoreSpec {
+            app_key: key,
+            desktop_file: (!window.desktop_file_name.trim().is_empty())
+                .then(|| window.desktop_file_name.clone()),
+            executable: process.as_ref().and_then(|details| details.2.clone()),
+            cwd: process
+                .as_ref()
+                .and_then(|details| details.1.clone())
+                .or_else(|| terminal.then(|| title_path_hint(&window.title)).flatten()),
+            terminal_kind,
+            safe_arguments: process
+                .as_ref()
+                .map(|details| codex_restore_arguments(&details.3))
+                .unwrap_or_default(),
+            ssh_arguments,
+            tmux_session,
+            tmux_pane,
+            agent: None,
+            terminal_tabs: Vec::new(),
+        },
+        foreground,
+    )
 }
 
 pub(crate) fn refresh_live_restore_spec(
@@ -557,19 +578,8 @@ pub(crate) fn terminal_process_matches(
 
 fn terminal_process_details(
     root_pid: i32,
-) -> (String, Option<String>, Option<String>, Vec<String>, i32) {
-    let best = terminal_restore_process_pid(root_pid, |pid| {
-        let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-        let children =
-            std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
-        (
-            name.trim().to_string(),
-            children
-                .split_whitespace()
-                .filter_map(|value| value.parse::<i32>().ok())
-                .collect(),
-        )
-    });
+) -> Option<(String, Option<String>, Option<String>, Vec<String>, i32)> {
+    let best = super::tmux::terminal_foreground(root_pid)?;
     let name = std::fs::read_to_string(format!("/proc/{best}/comm"))
         .unwrap_or_default()
         .trim()
@@ -590,9 +600,10 @@ fn terminal_process_details(
                 .collect()
         })
         .unwrap_or_default();
-    (name, cwd, executable, command_arguments, best)
+    Some((name, cwd, executable, command_arguments, best))
 }
 
+#[cfg(test)]
 fn terminal_restore_process_pid(
     root_pid: i32,
     mut read_process: impl FnMut(i32) -> (String, Vec<i32>),
@@ -788,6 +799,7 @@ mod tests {
                 cwd: "/project".into(),
                 kind: "codex".into(),
                 safe_arguments: Vec::new(),
+                agent: None,
             }),
             ..Default::default()
         };

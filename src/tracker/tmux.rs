@@ -421,11 +421,14 @@ fn pane_cache_key(session: &TmuxSession) -> (String, String, i32, u64) {
     )
 }
 
-pub(super) fn refresh_snapshot_panes(entries: &mut [(TrackedWindow, RestoreSpec)]) {
+pub(super) fn refresh_snapshot_panes(
+    entries: &mut [(TrackedWindow, RestoreSpec)],
+) -> Vec<Option<i32>> {
     let deadline = Instant::now() + SNAPSHOT_REFRESH_BUDGET;
-    let mut refreshed: HashMap<(String, String, i32, u64), Option<TmuxPaneRestore>> =
+    let mut refreshed: HashMap<(String, String, i32, u64), Option<(TmuxPaneRestore, i32)>> =
         HashMap::new();
-    for (_, restore) in entries {
+    let mut programs = vec![None; entries.len()];
+    for (index, (_, restore)) in entries.iter_mut().enumerate() {
         let Some(session) = restore.tmux_session.as_ref() else {
             continue;
         };
@@ -437,18 +440,28 @@ pub(super) fn refresh_snapshot_panes(entries: &mut [(TrackedWindow, RestoreSpec)
                 break;
             }
             let pane = (session_status(session) == Ok(SessionStatus::Exact))
-                .then(|| capture_pane(session))
+                .then(|| {
+                    query_pane(session)
+                        .ok()
+                        .and_then(|text| parse_pane_with_process(&text))
+                })
                 .flatten();
             refreshed.insert(key, pane.clone());
             pane
         };
-        if let Some(pane) = pane {
+        if let Some((pane, program)) = pane {
             restore.tmux_pane = Some(pane);
+            programs[index] = Some(program);
         }
     }
+    programs
 }
 
 fn parse_pane(text: &str) -> Option<TmuxPaneRestore> {
+    Some(parse_pane_with_process(text)?.0)
+}
+
+pub(super) fn parse_pane_with_process(text: &str) -> Option<(TmuxPaneRestore, i32)> {
     let fields = text.trim_end_matches('\n').split('\t').collect::<Vec<_>>();
     if fields.len() != 3 {
         return None;
@@ -463,6 +476,11 @@ fn parse_pane(text: &str) -> Option<TmuxPaneRestore> {
     }
     let (kind, program_pid) =
         foreground_pane_program(pid).unwrap_or_else(|| (pane_program_kind(fields[2], None), pid));
+    let kind = if matches!(kind, "ssh" | "tmux") {
+        "unsupported"
+    } else {
+        kind
+    };
     let cwd = std::fs::read_link(format!("/proc/{program_pid}/cwd"))
         .ok()
         .and_then(|path| path.to_str().map(str::to_owned))
@@ -489,15 +507,19 @@ fn parse_pane(text: &str) -> Option<TmuxPaneRestore> {
     } else {
         Vec::new()
     };
-    Some(TmuxPaneRestore {
-        cwd,
-        kind: kind.into(),
-        safe_arguments: if kind == "codex" {
-            super::codex_restore_arguments(&arguments)
-        } else {
-            Vec::new()
+    Some((
+        TmuxPaneRestore {
+            cwd,
+            kind: kind.into(),
+            safe_arguments: if kind == "codex" {
+                super::codex_restore_arguments(&arguments)
+            } else {
+                Vec::new()
+            },
+            agent: None,
         },
-    })
+        program_pid,
+    ))
 }
 
 #[derive(Clone)]
@@ -540,8 +562,19 @@ fn in_pane_foreground_group(process: &PaneProcessStat, pane: &PaneProcessStat) -
         && process.process_group == pane.foreground_group
 }
 
-fn pane_program_kind(name: &str, executable: Option<&str>) -> &'static str {
-    if let Some(kind) = ["codex", "agy", "htop", "nvtop"]
+pub(super) fn pane_program_kind(name: &str, executable: Option<&str>) -> &'static str {
+    if name == "pi"
+        && executable.is_some_and(|path| {
+            matches!(
+                Path::new(path.trim_end_matches(" (deleted)"))
+                    .file_name()
+                    .and_then(|name| name.to_str()),
+                Some("node" | "nodejs")
+            )
+        })
+    {
+        "pi"
+    } else if let Some(kind) = ["codex", "agy", "htop", "nvtop", "tmux", "ssh"]
         .into_iter()
         .find(|kind| super::terminal_process_matches(name, executable, kind))
     {
@@ -579,10 +612,11 @@ fn foreground_pane_program(pane_pid: i32) -> Option<(&'static str, i32)> {
                 .ok()
                 .and_then(|path| path.to_str().map(str::to_owned));
             let kind = pane_program_kind(&stat.name, executable.as_deref());
-            if matches!(kind, "codex" | "agy" | "htop" | "nvtop") {
+            if matches!(kind, "codex" | "agy" | "pi" | "htop" | "nvtop" | "tmux") {
                 return Some((kind, pid));
             }
             if fallback.is_none()
+                || (kind == "ssh" && fallback.is_some_and(|(old, _)| old != "ssh"))
                 || (kind == "unsupported" && fallback.is_some_and(|(old, _)| old == "shell"))
             {
                 fallback = Some((kind, pid));
@@ -607,6 +641,22 @@ fn foreground_pane_program(pane_pid: i32) -> Option<(&'static str, i32)> {
         }
     }
     fallback
+}
+
+pub(super) fn terminal_foreground(owner: i32) -> Option<i32> {
+    if owner <= 1 {
+        return None;
+    }
+    let children = std::fs::read_to_string(format!("/proc/{owner}/task/{owner}/children")).ok()?;
+    let mut tabs = children
+        .split_whitespace()
+        .filter_map(|child| child.parse::<i32>().ok())
+        .filter(|&child| pane_process_stat(child).is_some_and(|stat| stat.tty > 0));
+    let root = tabs.next()?;
+    if tabs.next().is_some() {
+        return None;
+    }
+    foreground_pane_program(root).map(|(_, pid)| pid)
 }
 
 fn query_pane(session: &TmuxSession) -> Result<String, String> {
@@ -866,10 +916,20 @@ pub(super) fn verify_session(session: &TmuxSession) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn recreate_arguments(
     session: &TmuxSession,
     pane: Option<&TmuxPaneRestore>,
     cwd: &Path,
+) -> Option<Vec<String>> {
+    recreate_arguments_with_agent(session, pane, cwd, None)
+}
+
+pub(super) fn recreate_arguments_with_agent(
+    session: &TmuxSession,
+    pane: Option<&TmuxPaneRestore>,
+    cwd: &Path,
+    agent: Option<&[String]>,
 ) -> Option<Vec<String>> {
     if !valid_session(session) || !cwd.is_absolute() || !valid_session_name(&session.session_name) {
         return None;
@@ -878,12 +938,20 @@ pub(super) fn recreate_arguments(
         "-S".into(),
         session.socket_path.clone(),
         "new-session".into(),
-        "-A".into(),
         "-s".into(),
         session.session_name.clone(),
         "-c".into(),
         cwd.to_str()?.into(),
     ];
+    if let Some(agent) = agent {
+        arguments
+            .extend(["fish", "-lc", super::restore::AGENT_RETURN_TO_FISH, "--"].map(String::from));
+        arguments.extend_from_slice(agent);
+        return Some(arguments);
+    }
+    if pane.is_some_and(|pane| super::restore::shell_fallback(&pane.kind, pane.agent.as_ref())) {
+        return Some(arguments);
+    }
     let command = match pane.map(|pane| pane.kind.as_str()).unwrap_or("shell") {
         "shell" | "unsupported" => None,
         "codex" => Some(super::codex_resume_arguments(&pane?.safe_arguments).join(" ")),
@@ -1187,6 +1255,7 @@ mod tests {
                 "--yolo".into(),
                 "some untrusted prompt; touch /tmp/never-run".into(),
             ],
+            agent: None,
         };
         let arguments = recreate_arguments(&session(), Some(&pane), Path::new(&pane.cwd)).unwrap();
         assert_eq!(
@@ -1195,7 +1264,6 @@ mod tests {
                 "-S",
                 "/tmp/tmux-test/default",
                 "new-session",
-                "-A",
                 "-s",
                 "qwen",
                 "-c",
@@ -1209,7 +1277,7 @@ mod tests {
         dangerous.session_name = "qwen; kill-server".into();
         assert!(recreate_arguments(&dangerous, Some(&pane), Path::new(&pane.cwd)).is_none());
         let legacy = recreate_arguments(&session(), None, Path::new("/project")).unwrap();
-        assert_eq!(legacy.len(), 8);
+        assert_eq!(legacy.len(), 7);
         let unsupported = TmuxPaneRestore {
             kind: "unsupported".into(),
             ..pane
@@ -1218,7 +1286,32 @@ mod tests {
             recreate_arguments(&session(), Some(&unsupported), Path::new("/project"))
                 .unwrap()
                 .len(),
-            8
+            7
+        );
+    }
+
+    #[test]
+    fn recreated_agent_arguments_preserve_the_exact_session_as_an_argument() {
+        let cwd = Path::new("/project with spaces");
+        let pane = TmuxPaneRestore {
+            cwd: cwd.display().to_string(),
+            kind: "pi".into(),
+            ..Default::default()
+        };
+        let exact = args(&[
+            "/trusted/pi-remote-qwen-radiance",
+            "--session",
+            "/project with spaces/.pi/sessions/exact.jsonl",
+        ]);
+        let restored =
+            recreate_arguments_with_agent(&session(), Some(&pane), cwd, Some(&exact)).unwrap();
+        assert_eq!(&restored[restored.len() - exact.len()..], &exact);
+        assert_eq!(restored[6], "/project with spaces");
+        assert_eq!(
+            recreate_arguments(&session(), Some(&pane), cwd)
+                .unwrap()
+                .len(),
+            7
         );
     }
 
@@ -1482,7 +1575,8 @@ mod tests {
             capture_pane(&created).unwrap().cwd,
             server.directory.display().to_string()
         );
-        let second = control_client(&server.program, &arguments);
+        assert_eq!(session_status(&saved).unwrap(), SessionStatus::Missing);
+        let second = control_client(&server.program, &attach_arguments(&created).unwrap());
         server.wait_for_client(second.0.id());
         assert_eq!(server.clients().len(), 2);
         assert!(first.0.try_wait().unwrap().is_none());
@@ -1519,6 +1613,7 @@ mod tests {
             cwd: server.directory.display().to_string(),
             kind: "htop".into(),
             safe_arguments: Vec::new(),
+            agent: None,
         };
         let arguments = recreate_arguments(&saved, Some(&pane), &server.directory).unwrap();
         let client = control_client(&server.program, &arguments);
@@ -1605,24 +1700,8 @@ mod tests {
         ];
         let mut original = control_client(&server.program, &original_args);
         server.wait_for_client(original.0.id());
-        let window = super::super::TrackedWindow {
-            id: "private-tmux-window".into(),
-            pid: original.0.id() as i32,
-            class: "xfce4-terminal".into(),
-            title: "codex inside tmux - Terminal".into(),
-            ..Default::default()
-        };
-        let captured = super::super::infer_restore_spec(&window);
-        assert_eq!(captured.terminal_kind.as_deref(), Some("tmux"));
-        assert_eq!(captured.tmux_session.as_ref(), Some(&session));
-        let upgraded = super::super::refresh_live_restore_spec(
-            &window,
-            super::super::RestoreSpec {
-                terminal_kind: Some("shell".into()),
-                ..Default::default()
-            },
-        );
-        assert_eq!(upgraded.tmux_session.as_ref(), Some(&session));
+        let captured = capture_session(original.0.id() as i32, &original_args, None);
+        assert_eq!(captured.as_ref(), Some(&session));
         verify_session(&session).unwrap();
 
         let restored = control_client(&server.program, &attach_arguments(&session).unwrap());

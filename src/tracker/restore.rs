@@ -221,7 +221,30 @@ pub(crate) fn assign_pending_windows(
         .iter()
         .map(|index| {
             let item = &pending[*index];
-            (item.wanted.clone(), item.restore.clone())
+            let mut restore = item.restore.clone();
+            let missing_directory = item.launched
+                && restore.terminal_kind.is_some()
+                && restore_directory(restore.cwd.as_deref(), restore.agent.as_ref()).1;
+            if item.launched
+                && restore.tmux_session.is_none()
+                && (missing_directory
+                    || restore
+                        .terminal_kind
+                        .as_deref()
+                        .is_some_and(|kind| shell_fallback(kind, restore.agent.as_ref())))
+            {
+                restore.terminal_kind = Some("shell".into());
+                restore.executable = None;
+                restore.agent = None;
+                if restore
+                    .cwd
+                    .as_deref()
+                    .is_none_or(|cwd| !expand_home(cwd).is_dir())
+                {
+                    restore.cwd = Some(home_directory().to_string_lossy().into_owned());
+                }
+            }
+            (item.wanted.clone(), restore)
         })
         .collect::<Vec<_>>();
     let candidates = current
@@ -246,10 +269,29 @@ fn assign_windows(
     allow_recreated_tmux: impl Fn(usize) -> bool,
 ) -> Vec<WindowAssignment> {
     let mut pairs = Vec::new();
-    let current_restores = current
+    let (mut current_restores, foreground): (Vec<_>, Vec<_>) = current
         .iter()
-        .map(super::infer_restore_spec)
-        .collect::<Vec<_>>();
+        .map(super::model::infer_restore_spec_with_process)
+        .unzip();
+    if specs
+        .iter()
+        .any(|(_, saved)| exact_agent_id(saved.agent.as_ref()).is_some())
+    {
+        let captures =
+            super::restore_capture::inspect(current_restores.iter().enumerate().filter_map(
+                |(index, restore)| {
+                    let kind = restore.terminal_kind.as_deref()?;
+                    super::restore_capture::agent_kind(kind).then_some((
+                        index,
+                        foreground[index]?,
+                        kind,
+                    ))
+                },
+            ));
+        for (index, capture) in captures {
+            current_restores[index].agent = Some(capture.agent);
+        }
+    }
     for (spec_index, (wanted, restore)) in specs.iter().enumerate() {
         for (window_index, window) in current
             .iter()
@@ -321,6 +363,11 @@ fn window_match_score(
     if wanted_is_ssh != current_is_ssh {
         return None;
     }
+    if let Some(id) = exact_agent_id(restore.agent.as_ref())
+        && exact_agent_id(current_restore.agent.as_ref()) != Some(id)
+    {
+        return None;
+    }
     let wanted_tmux = effective_terminal_kind(restore) == Some("tmux");
     let current_tmux = effective_terminal_kind(current_restore) == Some("tmux");
     if wanted_tmux || current_tmux {
@@ -366,14 +413,20 @@ fn window_match_score(
     if restore_terminal_kind.is_some() {
         if restore_terminal_kind == current_terminal_kind {
             score += 500;
-        } else if wanted_title != current_title {
+        } else if wanted.id != current.id && wanted_title != current_title {
             return None;
         }
         match (restore.cwd.as_deref(), current_restore.cwd.as_deref()) {
             (Some(wanted_cwd), Some(current_cwd)) if same_path(wanted_cwd, current_cwd) => {
                 score += 800;
             }
-            (Some(_), Some(_)) if !wanted_tmux && wanted_title != current_title => return None,
+            (Some(_), Some(_))
+                if !wanted_tmux
+                    && wanted_title != current_title
+                    && exact_agent_id(restore.agent.as_ref()).is_none() =>
+            {
+                return None;
+            }
             _ => {}
         }
     }
@@ -391,6 +444,15 @@ fn window_match_score(
 
 fn executable_name(path: &str) -> Option<&str> {
     Path::new(path).file_name()?.to_str()
+}
+
+fn exact_agent_id(agent: Option<&super::SavedAgent>) -> Option<(&'static str, &str)> {
+    match agent? {
+        super::SavedAgent::Codex { id, .. } => Some(("codex", id)),
+        super::SavedAgent::Agy { id } => Some(("agy", id)),
+        super::SavedAgent::Pi { id, .. } => Some(("pi", id)),
+        super::SavedAgent::Unavailable => None,
+    }
 }
 
 fn same_path(left: &str, right: &str) -> bool {
@@ -1113,32 +1175,203 @@ fn terminal_launch_plan(
     kind: &str,
     restore: &RestoreSpec,
 ) -> Result<LaunchPlan, LaunchUnavailable> {
-    let command = terminal_shell_command(kind, &restore.safe_arguments)?;
     let program = required_executable("xfce4-terminal")?;
     required_executable("fish")?;
-    if let Some((executable, _)) = &command {
-        required_executable(executable)?;
-        required_executable("bash")?;
-    }
-    let cwd = restore
-        .cwd
-        .as_deref()
-        .map(expand_home)
-        .filter(|path| path.is_dir())
-        .unwrap_or_else(home_directory);
+    let (cwd, missing_directory, adjustment) =
+        restore_directory(restore.cwd.as_deref(), restore.agent.as_ref());
+    let exact = if missing_directory {
+        None
+    } else {
+        agent_arguments(kind, restore.agent.as_ref(), &cwd, &restore.safe_arguments)?
+    };
+    let shell_only =
+        missing_directory || (exact.is_none() && shell_fallback(kind, restore.agent.as_ref()));
     let mut arguments = vec![OsString::from("--working-directory"), cwd.into_os_string()];
-    arguments.extend(terminal_restore_arguments(
-        command
-            .as_ref()
-            .map(|(_, shell_command)| shell_command.as_str()),
-    ));
+    if let Some(argv) = exact {
+        required_executable("bash")?;
+        arguments
+            .extend(["--execute", "fish", "-lc", AGENT_RETURN_TO_FISH, "--"].map(OsString::from));
+        arguments.extend(argv.into_iter().map(OsString::from));
+    } else if shell_only {
+        arguments.extend(terminal_restore_arguments(None));
+    } else {
+        let command = terminal_shell_command(kind, &restore.safe_arguments)?;
+        if let Some((executable, _)) = &command {
+            required_executable(executable)?;
+            required_executable("bash")?;
+        }
+        arguments.extend(terminal_restore_arguments(
+            command
+                .as_ref()
+                .map(|(_, shell_command)| shell_command.as_str()),
+        ));
+    }
     Ok(LaunchPlan {
         program,
         arguments,
         description: format!("{kind} terminal"),
         recreates_tmux: false,
-        partial_note: None,
+        partial_note: adjustment.or_else(|| shell_only.then(|| {
+            "Opened a shell; the saved foreground program or exact conversation could not be verified for replay".into()
+        })),
         tmux_socket: None,
+    })
+}
+
+pub(super) const AGENT_RETURN_TO_FISH: &str = "exec bash -m -c '\"$@\"; exec fish -l' -- $argv";
+
+pub(super) fn shell_fallback(kind: &str, agent: Option<&super::SavedAgent>) -> bool {
+    kind == "unsupported"
+        || matches!(agent, Some(super::SavedAgent::Unavailable))
+        || (kind == "pi" && agent.is_none())
+}
+
+fn restore_directory(
+    cwd: Option<&str>,
+    agent: Option<&super::SavedAgent>,
+) -> (PathBuf, bool, Option<String>) {
+    if let Some(saved) = cwd {
+        let path = expand_home(saved);
+        if path.is_absolute() && path.is_dir() {
+            return (path, false, None);
+        }
+    } else if agent.is_none() {
+        return (home_directory(), false, None);
+    }
+    if let Some(super::SavedAgent::Codex {
+        recorded_cwd: Some(recorded),
+        ..
+    }) = agent
+    {
+        let path = PathBuf::from(recorded);
+        if path.is_absolute() && path.is_dir() {
+            return (path, false, Some("The saved directory is unavailable; used the exact conversation's recorded directory".into()));
+        }
+    }
+    (home_directory(), true, Some("The saved directory is unavailable; opened a shell in home without replaying its program".into()))
+}
+
+fn invalid_agent(detail: impl Into<String>) -> LaunchUnavailable {
+    LaunchUnavailable {
+        code: LaunchUnavailableCode::UnsupportedTerminalKind,
+        detail: detail.into(),
+    }
+}
+
+fn agent_arguments(
+    kind: &str,
+    agent: Option<&super::SavedAgent>,
+    cwd: &Path,
+    safe_arguments: &[String],
+) -> Result<Option<Vec<String>>, LaunchUnavailable> {
+    use super::SavedAgent;
+    let Some(agent) = agent else { return Ok(None) };
+    let Some((expected, id)) = exact_agent_id(Some(agent)) else {
+        return Ok(None);
+    };
+    if kind != expected || !valid_session_id(id) {
+        return Err(invalid_agent("The saved conversation identity is invalid"));
+    }
+    let mut argv = match agent {
+        SavedAgent::Codex { .. } => {
+            let mut argv = vec!["codex".into(), "resume".into(), id.into()];
+            argv.extend(
+                super::codex_resume_arguments(safe_arguments)
+                    .into_iter()
+                    .skip(3)
+                    .map(String::from),
+            );
+            argv
+        }
+        SavedAgent::Agy { .. } => vec!["agy".into(), "--conversation".into(), id.into()],
+        SavedAgent::Pi { file, options, .. } => {
+            let file_path = Path::new(file);
+            if !valid_pi_options(options) || !pi_session_file_matches(file_path, cwd, id) {
+                return Err(invalid_agent(
+                    "The exact saved Pi session or launcher options could not be verified",
+                ));
+            }
+            let mut argv = vec!["pi-remote-qwen-radiance".into()];
+            argv.extend(options.iter().cloned());
+            argv.extend(["--session".into(), file.clone()]);
+            argv
+        }
+        SavedAgent::Unavailable => unreachable!(),
+    };
+    let executable = required_executable(&argv[0])?;
+    argv[0] = executable
+        .to_str()
+        .ok_or_else(|| invalid_agent("The conversation launcher path is not UTF-8"))?
+        .into();
+    Ok(Some(argv))
+}
+
+fn valid_pi_options(options: &[String]) -> bool {
+    if options.len() < 2 || options[0] != "--reuse-existing" || options[1] != "--no-install" {
+        return false;
+    }
+    let pairs = options[2..].chunks_exact(2);
+    let mut seen = HashSet::new();
+    pairs.remainder().is_empty()
+        && pairs.into_iter().all(|pair| {
+            let (option, value) = (pair[0].as_str(), pair[1].as_str());
+            seen.insert(option)
+                && match option {
+                    "--thinking" => matches!(value, "off" | "low" | "medium" | "xhigh"),
+                    "--local-port" => value.parse::<u16>().is_ok_and(|port| port > 0),
+                    "--remote" => {
+                        !value.is_empty()
+                            && !value.starts_with('-')
+                            && value.len() <= 255
+                            && value
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._@:-".contains(&b))
+                    }
+                    _ => false,
+                }
+        })
+}
+
+fn pi_session_file_matches(file: &Path, cwd: &Path, id: &str) -> bool {
+    use std::io::{BufRead, Read};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let sessions = cwd.join(".pi/sessions");
+    if !cwd.is_absolute()
+        || file.parent() != Some(sessions.as_path())
+        || file.extension().is_none_or(|ext| ext != "jsonl")
+    {
+        return false;
+    }
+    let owned = |meta: &std::fs::Metadata| {
+        meta.uid() == rustix::process::getuid().as_raw() && meta.mode() & 0o022 == 0
+    };
+    if [cwd.join(".pi"), sessions].iter().any(|dir| {
+        !dir.symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir() && owned(&meta))
+    }) {
+        return false;
+    }
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(file)
+    else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && owned(&meta) && meta.nlink() == 1)
+    {
+        return false;
+    }
+    let mut line = Vec::new();
+    let mut reader = std::io::BufReader::new(file.take(65_537));
+    if reader.read_until(b'\n', &mut line).is_err() || line.len() > 65_536 {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(&line).is_ok_and(|header| {
+        header["type"].as_str() == Some("session") && header["id"].as_str() == Some(id)
     })
 }
 
@@ -1185,21 +1418,38 @@ fn tmux_terminal_launch_plan(restore: &RestoreSpec) -> Result<LaunchPlan, Launch
                 } else {
                     cwd.clone()
                 };
+                let mut exact = None;
                 if let Some(pane) = pane {
-                    match pane.kind.as_str() {
-                        "codex" | "agy" | "htop" | "nvtop" => {
-                            required_executable(&pane.kind)?;
-                        }
-                        "shell" | "unsupported" => {}
-                        other => {
-                            return Err(missing(format!(
-                                "Saved tmux pane program {other:?} is not safe to replay"
-                            )));
+                    exact = agent_arguments(
+                        &pane.kind,
+                        pane.agent.as_ref(),
+                        &pane_cwd,
+                        &pane.safe_arguments,
+                    )?;
+                    if exact.is_some() {
+                        required_executable("bash")?;
+                    } else if !shell_fallback(&pane.kind, pane.agent.as_ref()) {
+                        match pane.kind.as_str() {
+                            "codex" | "agy" | "htop" | "nvtop" => {
+                                required_executable(&pane.kind)?;
+                            }
+                            "shell" | "unsupported" => {}
+                            other => {
+                                return Err(missing(format!(
+                                    "Saved tmux pane program {other:?} is not safe to replay"
+                                )));
+                            }
                         }
                     }
                 }
                 (
-                    super::tmux::recreate_arguments(session, pane, &pane_cwd).ok_or_else(|| {
+                    super::tmux::recreate_arguments_with_agent(
+                        session,
+                        pane,
+                        &pane_cwd,
+                        exact.as_deref(),
+                    )
+                    .ok_or_else(|| {
                         missing("Invalid saved tmux session name or pane metadata".into())
                     })?,
                     true,
@@ -1216,12 +1466,11 @@ fn tmux_terminal_launch_plan(restore: &RestoreSpec) -> Result<LaunchPlan, Launch
         partial_note: if recreates_tmux && restore.tmux_pane.is_none() {
             Some("The saved snapshot has no tmux pane details; the named session was opened, but its previous program could not be recovered or verified".into())
         } else if recreates_tmux
-            && restore
-                .tmux_pane
-                .as_ref()
-                .is_some_and(|pane| pane.kind == "unsupported")
+            && restore.tmux_pane.as_ref().is_some_and(|pane| {
+                shell_fallback(&pane.kind, pane.agent.as_ref())
+            })
         {
-            Some("The saved tmux pane ran an unsupported program; the named session was opened without replaying that program".into())
+            Some("The saved tmux pane's program or exact conversation could not be verified; opened a shell without replaying it".into())
         } else if recreates_tmux {
             Some("The named tmux session was opened from saved pane metadata; its previous pane contents and exact interactive program state could not be verified".into())
         } else {
@@ -1231,7 +1480,7 @@ fn tmux_terminal_launch_plan(restore: &RestoreSpec) -> Result<LaunchPlan, Launch
     })
 }
 
-fn tmux_terminal_arguments(tmux_arguments: Vec<String>) -> Vec<OsString> {
+pub(super) fn tmux_terminal_arguments(tmux_arguments: Vec<String>) -> Vec<OsString> {
     let mut arguments = [
         "--execute",
         "fish",
@@ -1473,6 +1722,59 @@ fn expand_home(path: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verified_agent_requires_the_same_conversation_even_with_an_identical_title() {
+        let window = TrackedWindow {
+            id: "one".into(),
+            title: "codex - same project - Terminal".into(),
+            class: "xfce4-terminal".into(),
+            ..Default::default()
+        };
+        let wanted = RestoreSpec {
+            cwd: Some("/old-path".into()),
+            terminal_kind: Some("codex".into()),
+            agent: Some(super::super::SavedAgent::Codex {
+                id: "12345678-1234-1234-1234-123456789abc".into(),
+                recorded_cwd: None,
+            }),
+            ..Default::default()
+        };
+        let mut current = wanted.clone();
+        current.agent = Some(super::super::SavedAgent::Codex {
+            id: "12345678-1234-1234-1234-987654321abc".into(),
+            recorded_cwd: None,
+        });
+        assert!(window_match_score(&window, &wanted, &window, &current, false).is_none());
+        current.agent.clone_from(&wanted.agent);
+        current.cwd = Some("/new-path".into());
+        assert!(window_match_score(&window, &wanted, &window, &current, false).is_some());
+    }
+
+    #[test]
+    fn pi_restore_only_accepts_a_matching_project_file_and_allowlisted_options() {
+        let directory =
+            std::env::temp_dir().join(format!("al-pi-restore-file-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let cwd = directory.as_path();
+        let sessions = cwd.join(".pi/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let path = sessions.join("with spaces.jsonl");
+        std::fs::write(&path, format!("{{\"type\":\"session\",\"id\":\"{id}\"}}\n")).unwrap();
+        assert!(pi_session_file_matches(&path, cwd, id));
+        assert!(!pi_session_file_matches(&path, cwd, ""));
+        let link = sessions.join("symlink.jsonl");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(!pi_session_file_matches(&link, cwd, id));
+        let mut options = ["--reuse-existing", "--no-install", "--thinking", "xhigh"]
+            .map(String::from)
+            .to_vec();
+        assert!(valid_pi_options(&options));
+        options.extend(["--session".into(), "last".into()]);
+        assert!(!valid_pi_options(&options));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     use super::*;
 
     #[test]

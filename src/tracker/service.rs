@@ -525,6 +525,7 @@ impl Runtime {
         window_changes_since(&state, since, run_id)
     }
 
+    #[cfg(test)]
     fn restorable_windows(&self) -> Vec<TrackedWindow> {
         self.windows()
             .into_iter()
@@ -1266,13 +1267,14 @@ impl Runtime {
                 state.durable_generation,
             )
         };
-        super::tmux::refresh_snapshot_panes(&mut windows);
-        let result = self
-            .0
-            .database
-            .lock()
-            .unwrap()
-            .create_snapshot_with_entries(None, RECOVERY_KIND, &boot_id, &windows, now_ms());
+        super::restore_capture::snapshot(&mut windows);
+        let result = self.0.database.lock().unwrap().create_snapshot_with_entries(
+            None,
+            RECOVERY_KIND,
+            &boot_id,
+            &windows,
+            now_ms(),
+        );
         let mut state = self.0.state.lock().unwrap();
         state.recovery_write_in_flight = false;
         match result {
@@ -1316,7 +1318,7 @@ impl Runtime {
             state.periodic_write_in_flight = true;
             (windows, state.boot_id.clone())
         };
-        super::tmux::refresh_snapshot_panes(&mut windows);
+        super::restore_capture::snapshot(&mut windows);
         let result = self
             .0
             .database
@@ -2384,9 +2386,12 @@ impl TrackerApi {
 
     #[zbus(name = "CreateSnapshot")]
     fn create_snapshot(&self, name: &str) -> String {
-        let windows = self.0.restorable_windows();
-        let boot_id = self.0.0.state.lock().unwrap().boot_id.clone();
-        let result = self.0.0.database.lock().unwrap().create_snapshot(
+        let (mut windows, boot_id) = {
+            let state = self.0.0.state.lock().unwrap();
+            (state_snapshot_entries(&state), state.boot_id.clone())
+        };
+        super::restore_capture::snapshot(&mut windows);
+        let result = self.0.0.database.lock().unwrap().create_snapshot_with_entries(
             Some(name.trim()),
             "named",
             &boot_id,

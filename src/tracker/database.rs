@@ -1503,6 +1503,7 @@ mod tests {
                 cwd: "/project".into(),
                 kind: "codex".into(),
                 safe_arguments: vec!["--dangerously-bypass-approvals-and-sandbox".into()],
+                agent: None,
             }),
             ..Default::default()
         };

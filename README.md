@@ -301,10 +301,13 @@ session is attached without replacing its panes or detaching another client.
 For a missing session, the restore recipe can start a new one in the saved
 directory with a supported foreground app or fresh shell. It cannot recreate
 unsaved state, arbitrary commands, extra panes/windows, or remote tmux behind
-SSH. Codex snapshot replay may use `resume --last`, and agy may use `-c`;
-these need not reopen the conversation that was visible when the snapshot
-was taken. An [in-place update](#updates-and-recovery-plans) refuses to guess
-a conversation this way.
+SSH.
+
+New snapshots capture exact Codex, agy and supported Pi identities for
+direct terminals and tmux panes. When a Codex directory is missing, restore
+can use the directory recorded by that exact conversation; otherwise it
+opens a shell and reports the missing directory. Older records without
+agent identities retain their legacy resume recipe.
 
 ## Settings, commands and local data
 
