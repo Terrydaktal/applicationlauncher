@@ -19,6 +19,7 @@ use std::os::unix::fs::PermissionsExt;
 
 mod models;
 use models::*;
+mod activation_border;
 mod config;
 mod icon;
 mod ranking_model;

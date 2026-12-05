@@ -200,6 +200,9 @@ dependencies = [
  "signal-hook",
  "syn 2.0.117",
  "tracing",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
  "wgpu",
  "zbus",
 ]

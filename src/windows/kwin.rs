@@ -801,45 +801,6 @@ pub(crate) fn load_pinned_apps() -> Vec<PathBuf> {
     pinned
 }
 
-pub(crate) fn get_window_geometry(kpath: &Path, id: &str) -> Option<(f32, f32, f32, f32)> {
-    let output = applicationlauncher::process::output_with_timeout(
-        {
-            let mut command = Command::new(kpath);
-            command.args(["getwindowgeometry", id]);
-            command
-        },
-        Duration::from_secs(2),
-    )
-    .ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    let mut x = None;
-    let mut y = None;
-    let mut width = None;
-    let mut height = None;
-
-    for line in stdout.lines() {
-        let line = line.trim();
-        if line.starts_with("Position:") {
-            let pos_part = line.strip_prefix("Position:")?.trim();
-            let coords: Vec<&str> = pos_part.split(',').collect();
-            if coords.len() >= 2 {
-                x = coords[0].parse::<f32>().ok();
-                y = coords[1].parse::<f32>().ok();
-            }
-        } else if line.starts_with("Geometry:") {
-            let geom_part = line.strip_prefix("Geometry:")?.trim();
-            let dims: Vec<&str> = geom_part.split('x').collect();
-            if dims.len() >= 2 {
-                width = dims[0].parse::<f32>().ok();
-                height = dims[1].parse::<f32>().ok();
-            }
-        }
-    }
-
-    Some((x?, y?, width?, height?))
-}
-
 pub(crate) fn get_snapshot_window_details(id: &str) -> SnapshotWindowDetails {
     let output = applicationlauncher::process::output_with_timeout(
         {

@@ -13,6 +13,9 @@ release-minimal = ["log/release_max_level_off", "tracing/release_max_level_off"]
 [dependencies]
 eframe = { version = "0.33.0", default-features = false, features = ["accesskit", "default_fonts", "wayland", "wgpu", "x11"] }
 wgpu = { version = "27.0.1", default-features = false, features = ["vulkan"] }
+wayland-client = "0.31.14"
+wayland-protocols = { version = "0.32.12", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 egui_extras = { version = "0.33.0", default-features = false, features = ["file", "image", "svg"] }
 image = { version = "0.25.5", default-features = false, features = ["png", "jpeg"] }
 freedesktop-icons = "0.4.0"

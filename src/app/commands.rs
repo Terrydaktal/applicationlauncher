@@ -1,4 +1,8 @@
 use super::*;
+use crate::activation_border;
+use std::sync::atomic::AtomicU64;
+
+static BORDER_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 impl App {
     pub(super) fn launch_app_and_exit(&self, app: &AppInfo, ctx: &egui::Context) {
@@ -173,26 +177,42 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         if let Some(ref kpath) = self.kdotool_path {
             let kpath = kpath.clone();
-            let id_clone = id.clone();
+            let request = BORDER_REQUEST
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
             std::thread::spawn(move || {
-                // Query geometry first
-                let geom = get_window_geometry(&kpath, &id_clone);
-
-                // Activate the window and raise it to make sure it comes to the top
-                let _ = applicationlauncher::process::status_with_timeout(
-                    {
-                        let mut command = Command::new(&kpath);
-                        command.args(["windowactivate", &id_clone, "windowraise", &id_clone]);
-                        command
-                    },
+                let cancelled = || BORDER_REQUEST.load(Ordering::Relaxed) != request;
+                if cancelled() {
+                    return;
+                }
+                let mut command = Command::new(kpath);
+                command.args(["windowactivate", &id, "windowraise", &id, "getactivewindow"]);
+                let Ok(output) = applicationlauncher::process::output_with_timeout(
+                    command,
                     Duration::from_secs(3),
-                );
+                ) else {
+                    return;
+                };
+                if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != id
+                {
+                    return;
+                }
 
-                if let Some(geometry) = geom {
-                    let overlay = border_overlay_command(geometry, &id_clone);
-                    if let Err(error) = applicationlauncher::process::spawn_and_reap(overlay) {
+                let Some(rect) = activation_border::settled_window_rect(&id, cancelled) else {
+                    return;
+                };
+                if !activation_border::flash(rect, cancelled) && !cancelled() {
+                    let geometry = (
+                        rect.x as f32,
+                        rect.y as f32,
+                        rect.width as f32,
+                        rect.height as f32,
+                    );
+                    if let Err(error) = applicationlauncher::process::spawn_and_reap(
+                        border_overlay_command(geometry, &id),
+                    ) {
                         applicationlauncher::diagnostic_log!(
-                            "Could not show activation border for window {id_clone}: {error}"
+                            "Could not show activation border for window {id}: {error}"
                         );
                     }
                 }
