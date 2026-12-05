@@ -43,8 +43,9 @@ class DebuggabilityContract(unittest.TestCase):
 
     def test_default_publication_follows_the_real_postimage_and_diagnosis_gates(self):
         matrix = (ROOT / "build-support/release_matrix.py").read_text()
-        for gate in ("verify_release_artifact.py", "verify_release_diagnosis.py", "verify_performance_closure.py"):
-            self.assertLess(matrix.index(gate), matrix.index('shutil.copyfile(output / "release-observable"'))
+        for gate in ("outputs.verify()", "verify_release_artifact.py", "verify_release_diagnosis.py", "verify_performance_closure.py"):
+            self.assertLess(matrix.index(gate), matrix.index("baseline.publish(directory, receipt)"))
+        self.assertLess(matrix.index("baseline = _release.ReleaseReceipt"), matrix.index("observe=outputs.feed"))
         wrapper = (ROOT / "scripts/lib/release-compatibility.sh").read_text()
         self.assertIn("build-release-matrix", wrapper)
         self.assertNotIn("cargo build", wrapper)

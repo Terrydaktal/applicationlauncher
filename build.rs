@@ -57,6 +57,10 @@ fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
 }
 
 fn main() {
+    // The release publisher supplies a per-invocation marker to request a real
+    // compile rather than backfilling provenance for a cached binary. The value
+    // is never embedded in product metadata or exposed at runtime.
+    println!("cargo:rerun-if-env-changed=APPLICATIONLAUNCHER_RELEASE_BUILD_TOKEN");
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let source_dir = if let Ok(metadata) = fs::read(manifest_dir.join("source-root.json")) {
         let value: serde_json::Value = serde_json::from_slice(&metadata).unwrap();

@@ -7,23 +7,26 @@ import os
 from pathlib import Path
 import shutil
 import selectors
+import secrets
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 
-_spec = importlib.util.spec_from_file_location("minimal_workspace", Path(__file__).with_name("minimal_workspace.py"))
-_workspace = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_workspace)
+sys.dont_write_bytecode = True
+_spec = importlib.util.spec_from_file_location("release_receipt", Path(__file__).with_name("release_receipt.py"))
+_release = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_release)
+_workspace = _release.load_module("minimal_workspace", Path(__file__).with_name("minimal_workspace.py"))
 prepare, ROOT = _workspace.prepare, _workspace.ROOT
 
 COMPONENTS = ("applicationlauncher", "applicationlauncherd")
 BUILD = ROOT / "target/profile-build"
 
 
-def run(command, log):
-    process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+def run(command, log, *, environment=None, observe=None):
+    process = subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     selector = selectors.DefaultSelector()
     selector.register(process.stdout, selectors.EVENT_READ)
     deadline = time.monotonic() + 1800
@@ -37,6 +40,10 @@ def run(command, log):
                 if not data:
                     selector.unregister(key.fileobj)
                 else:
+                    if observe is not None:
+                        data = observe(data)
+                    if not data:
+                        continue
                     tail.extend(data)
                     del tail[:-1048576]
                     log.write_bytes(tail)
@@ -87,6 +94,7 @@ def main():
             (BUILD / "release").mkdir(parents=True, exist_ok=True)
     variants = ("release-minimal", "diagnostic-build", "release-observable")
     receipts = []
+    observable = None
     for profile in variants:
         if arguments.only and profile != arguments.only:
             continue
@@ -107,7 +115,14 @@ def main():
         else:
             command += ["--locked"]
         print(f"Building {profile}; log: {log}", flush=True)
-        run(command, log)
+        if profile == "release-observable":
+            command[command.index("--message-format=short")] = "--message-format=json"
+            outputs = _release.CargoOutputs({name: BUILD / "release" / name for name in COMPONENTS})
+            baseline = _release.ReleaseReceipt(ROOT, _workspace.local_dependencies, command, COMPONENTS)
+            run(command, log, environment={**os.environ, _release.REBUILD_TOKEN: secrets.token_hex(16)}, observe=outputs.feed)
+            outputs.verify()
+        else:
+            run(command, log)
         directory = package(profile, output)
         if profile == "release-minimal":
             run([sys.executable, "-I", "-B", str(ROOT / "build-support/minimal_workspace.py"), "--negative", "--test"], log)
@@ -126,6 +141,8 @@ def main():
              "--profile", profile, "--artifacts", str(directory), "--archive", str(archive_root)], log)
         receipt = json.loads((directory / "verification.json").read_text())
         receipts.append(receipt)
+        if profile == "release-observable":
+            observable = (baseline, directory, receipt)
     if not arguments.only:
         digests = {row["artifacts"][0]["identity"]["product_semantic_sha256"] for row in receipts}
         if len(digests) != 1:
@@ -145,18 +162,11 @@ def main():
              *[str(output / profile / "applicationlauncher") for profile in variants]], output / "matrix-gates.log")
     run([sys.executable, "-I", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_debuggability_contract.py"], output / "matrix-gates.log")
     run([sys.executable, "-B", str(ROOT / "tests/benchmark_lifecycle_timing.py"), str(output / "lifecycle-overhead.json")], output / "matrix-gates.log")
-    if not arguments.only or arguments.only == "release-observable":
+    if observable is not None:
         # Publish only after the matrix's gates, never while another variant is
         # compiling. A source change or a failed proof preserves the old pair.
-        for name in COMPONENTS:
-            descriptor, temporary = tempfile.mkstemp(prefix=".observable-", dir=ROOT / "target/release")
-            os.close(descriptor)
-            try:
-                shutil.copyfile(output / "release-observable" / name, temporary)
-                os.chmod(temporary, 0o700)
-                os.replace(temporary, ROOT / "target/release" / name)
-            finally:
-                Path(temporary).unlink(missing_ok=True)
+        baseline, directory, receipt = observable
+        baseline.publish(directory, receipt)
     receipt_path = output / ("matrix.json" if not arguments.only else arguments.only + "-matrix.json")
     receipt_path.write_text(json.dumps(dict(schema_version=1, complete_matrix=not bool(arguments.only), default="release-observable", artifacts=receipts), indent=2) + "\n")
     print(f"Verified artifact matrix: {receipt_path}; no running process was restarted")
