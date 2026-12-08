@@ -42,6 +42,33 @@ class RestoreResults(unittest.TestCase):
             stack.enter_context(patch.object(worker.time, "sleep", side_effect=self.advance))
             return worker.verify_server_programs(self.plan, self.plan["server"], self.pane_map, self.directory)
 
+    def test_server_gates_only_wait_for_their_attached_agent_viewer(self):
+        agent, shell, detached = [self.directory / f"gate-{pane}" for pane in (1, 2, 3)]
+        plan = self.plan
+        plan["bindings"] = [{"session": "$1"}]
+        plan["sessions"].append(["$2", "detached", "1", "", "@2"])
+        plan["windows"].append(["$2", "@2", "0", "detached", "layout", "80", "24", "0"])
+        plan["panes"].append(["@2", "%3", "0", "1"])
+        plan["programs"]["%3"] = {"program": {"kind": "codex"}}
+        polls = []
+
+        def query(_server, action, *args, **options):
+            if action == "list-sessions":
+                return "work\t$8\ndetached\t$9\n"
+            polls.append(self.clock)
+            self.assertFalse(agent.exists())
+            if len(polls) > 1:
+                self.assertTrue(shell.exists())
+                self.assertTrue(detached.exists())
+            return "90:$8:0:0\n" if len(polls) == 1 else "90:$8:0:1\n"
+
+        with patch.object(worker, "run_tmux", side_effect=query), \
+                patch.object(worker.time, "monotonic", side_effect=lambda: self.clock), \
+                patch.object(worker.time, "sleep", side_effect=self.advance):
+            worker.release_server_programs(plan, plan["server"], [agent, shell, detached], self.directory)
+        self.assertEqual(polls, [0, .05])
+        self.assertTrue(agent.exists())
+
     def test_failed_pi_launcher_is_reported_immediately_and_other_panes_are_verified(self):
         worker.atomic_record(worker.restore_receipt(self.directory, "%1"), dict(exit_code=2))
         seen = []

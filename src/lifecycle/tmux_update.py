@@ -332,6 +332,11 @@ def remote_mosh_client(client, records=()):
     return None
 
 
+def server_panes(server):
+    return [list(row) for row in dict.fromkeys(tuple(row) for row in rows(run_tmux(
+        server, "list-panes", "-a", "-F", "#{window_id}\t#{pane_id}\t#{pane_index}\t#{pane_active}"), 4))]
+
+
 def server_plan(server, records):
     sessions = rows(run_tmux(server, "list-sessions", "-F",
         "#{session_id}\t#{session_name}\t#{session_created}\t#{session_group}\t#{window_id}"), 5)
@@ -339,10 +344,22 @@ def server_plan(server, records):
         raise Refused("Empty or grouped tmux sessions are not supported for server replacement")
     windows = rows(run_tmux(server, "list-windows", "-a", "-F",
         "#{session_id}\t#{window_id}\t#{window_index}\t#{window_name}\t#{window_layout}\t#{window_width}\t#{window_height}\t#{window_zoomed_flag}"), 8)
-    if len({row[1] for row in windows}) != len(windows):
-        raise Refused("Linked tmux windows are not supported for server replacement; no sessions were stopped")
-    panes = rows(run_tmux(server, "list-panes", "-a", "-F",
-        "#{window_id}\t#{pane_id}\t#{pane_index}\t#{pane_active}"), 4)
+    window_ids = list(dict.fromkeys(row[1] for row in windows))
+    sizing = {}
+    if window_ids:
+        queries = []
+        for window_id in window_ids:
+            tmux_ids(window_id, "@")
+            queries.extend(["show-options", "-Aw", "-t", window_id, "window-size", ";"])
+        options = run_tmux(server, *queries[:-1]).splitlines()
+        if len(options) != len(window_ids):
+            raise Refused("Could not identify tmux window sizing policy")
+        for window_id, row in zip(window_ids, options):
+            option, _, policy = row.partition(" ")
+            if option not in {"window-size", "window-size*"} or policy not in {"manual", "latest", "largest", "smallest"}:
+                raise Refused("Unknown tmux window sizing policy")
+            sizing[window_id] = None if option.endswith("*") else policy
+    panes = server_panes(server)
     if len(panes) > 128:
         raise Refused("More than 128 tmux panes exceed the bounded server-replacement limit")
     clients = rows(run_tmux(server, "list-clients", "-F", "#{client_pid}\t#{session_id}\t#{session_name}"), 3)
@@ -374,7 +391,7 @@ def server_plan(server, records):
             colours[name] = value
     server = dict(server, colour_environment=colours)
     return dict(kind="tmux_server", server=server, sessions=sessions, windows=windows, panes=panes,
-                programs=unique_panes, bindings=bindings, remote_clients=remote_clients)
+                programs=unique_panes, bindings=bindings, remote_clients=remote_clients, sizing=sizing)
 
 
 def server_restart_scope(plan):
@@ -513,51 +530,81 @@ def recreate_server(plan, directory, commands=None):
         # A closed gate ensures no duplicate Codex session starts before every binding is rebuilt.
         command = 'while [ ! -f "$1" ]; do sleep 0.05; done; shift; exec "$@"'
         argv = commands[pane]["argv"] if commands is not None else pane_command(program, receipt)
-        return ["/bin/sh", "-c", command, "application-update-gate", str(gate), *argv]
+        return ["-c", program["cwd"], "/bin/sh", "-c", command, "application-update-gate", str(gate), *argv]
     for old_session, name, _, _, active_window in plan["sessions"]:
         session_windows = [row for row in plan["windows"] if row[0] == old_session]
         if not session_windows:
             raise Refused("A captured tmux session has no windows")
-        for ordinal, row in enumerate(session_windows):
+        first_window = session_windows[0]
+        returned = creation("new-session", "-d", "-P", "-F", "#{session_id}\t#{window_id}",
+                            "-s", name, "-x", first_window[5], "-y", first_window[6], "/bin/sleep", "120")
+        session, placeholder = tmux_ids(returned, "$@")
+        session_map[old_session] = session
+        windows, members_by_window = [], {}
+        for row in session_windows:
             _, old_window, index, title, layout, width, height, zoomed = row
             members = sorted([pane for pane in plan["panes"] if pane[0] == old_window], key=lambda value: int(value[2]))
             if not members:
                 raise Refused("A captured tmux window has no panes")
-            first = members[0][1]
-            cwd = plan["programs"][first]["program"]["cwd"]
-            if ordinal == 0:
-                returned = creation("new-session", "-d", "-P", "-F", "#{session_id}\t#{window_id}\t#{pane_id}",
-                                    "-s", name, "-n", title, "-x", width, "-y", height, "-c", cwd, *gated(first))
-                new_session, new_window, new_pane = returned.split("\t")
-                session_map[old_session] = new_session
-                actual_index = creation("display-message", "-p", "-t", new_window, "#{window_index}")
-                if actual_index != index:
-                    creation("move-window", "-s", new_window, "-t", f"{new_session}:{index}")
-            elif old_window in window_map:
-                creation("link-window", "-s", window_map[old_window], "-t", f"{session_map[old_session]}:{index}")
-                continue
-            else:
-                returned = creation("new-window", "-d", "-P", "-F", "#{window_id}\t#{pane_id}",
-                                    "-t", f"{session_map[old_session]}:{index}", "-n", title, "-c", cwd, *gated(first))
-                new_window, new_pane = returned.split("\t")
-            window_map[old_window], pane_map[first] = new_window, new_pane
-            for _, old_pane, _, _ in members[1:]:
-                program = plan["programs"][old_pane]["program"]
-                new_pane = creation("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", new_window,
-                                    "-c", program["cwd"], *gated(old_pane))
-                pane_map[old_pane] = new_pane
-            creation("select-layout", "-t", new_window, layout)
-            for _, old_pane, _, _ in members:
+            members_by_window[old_window] = members
+            windows.append(dict(source=old_window, index=index, name=title, layout=layout, width=width, height=height,
+                                zoomed=zoomed == "1", size_policy=plan.get("sizing", {}).get(old_window),
+                                active=next((i for i, pane in enumerate(members) if pane[3] == "1"), 0),
+                                panes=[] if old_window in window_map else [gated(pane[1]) for pane in members]))
+        for source, (_, panes) in replay_windows(creation, session, placeholder, windows, window_map).items():
+            for (_, old_pane, _, _), pane in zip(members_by_window[source], panes, strict=True):
+                pane_map[old_pane] = pane
                 previous_remain = plan["programs"][old_pane].get("remain_on_exit", "")
                 if previous_remain:
-                    creation("set-option", "-p", "-t", pane_map[old_pane], "remain-on-exit", previous_remain)
-            active = next((pane[1] for pane in members if pane[3] == "1"), first)
-            creation("select-pane", "-t", pane_map[active])
-            if zoomed == "1":
-                creation("resize-pane", "-Z", "-t", pane_map[active])
-        creation("select-window", "-t", window_map[active_window])
+                    creation("set-option", "-p", "-t", pane, "remain-on-exit", previous_remain)
+        active_index = next(row[2] for row in session_windows if row[1] == active_window)
+        creation("select-window", "-t", f"{session}:{active_index}", ";", "kill-window", "-t", placeholder)
         restart_event(directory, "session_gated", session=name, pane_map=pane_map, gates=[str(path) for path in gates])
     return gates, pane_map
+
+
+def release_server_programs(plan, replacement, gates, directory):
+    attached = {binding["session"] for binding in plan["bindings"]}
+    viewers = {}
+    for session, window, *_ in plan["windows"]:
+        if session in attached:
+            viewers.setdefault(window, set()).add(session)
+    needs_palette = {pane: viewers.get(window, set()) for window, pane, *_ in plan["panes"]
+                     if plan["programs"][pane]["program"]["kind"] in {"codex", "agy", "pi"}}
+    pending = {}
+    for gate in gates:
+        pane = "%" + gate.name.removeprefix("gate-")
+        pending[gate] = needs_palette.get(pane, set())
+    session_ids = {}
+    if any(pending.values()):
+        try:
+            actual = dict(rows(run_tmux(replacement, "list-sessions", "-F", "#{session_name}\t#{session_id}", timeout=1), 2))
+            session_ids = {old: actual[name] for old, name, *_ in plan["sessions"] if old in attached and name in actual}
+        except Refused:
+            pass
+    deadline = time.monotonic() + 5
+    while pending:
+        remaining = deadline - time.monotonic()
+        statuses = {}
+        if session_ids and remaining > 0 and any(pending.values()):
+            try:
+                records = run_tmux(replacement, "list-clients", "-F", PALETTE_FORMAT, timeout=min(remaining, 1))
+            except Refused:
+                records = ""
+            statuses = {old: palette_status(records, replacement["process"]["pid"], current)
+                        for old, current in session_ids.items()}
+        for gate, sessions in list(pending.items()):
+            states = {statuses.get(session, "waiting") if session in session_ids else "unavailable" for session in sessions}
+            if states and "ready" not in states:
+                if "waiting" in states and remaining > 0:
+                    continue
+                reason = "timeout" if remaining <= 0 else ("unsupported" if "unsupported" in states else "unavailable")
+                restart_event(directory, "palette_unverified", pane=gate.name, reason=reason)
+            descriptor = os.open(gate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(descriptor)
+            del pending[gate]
+        if pending:
+            time.sleep(min(0.05, max(0, remaining)))
 
 
 def preflight_server(plan, directory):

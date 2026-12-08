@@ -19,6 +19,11 @@
       "tests": ["test_exact_update_previews_same_pane_or_native_tab_with_explicit_conversation", "test_whole_window_uses_the_same_agy_plan_and_keeps_login_context_out_of_records", "test_tmux_server_and_selected_program_plan_the_same_verified_agy", "test_server_rollback_restarts_agy_with_the_prepared_login_context", "test_changed_login_context_refuses_to_stop_or_report_verified_restart"]
     },
     {
+      "id": "TERMUPDATE-TMUX-REPLAY",
+      "contract": "Confirmed tmux server replacement and saved restore share window and pane reconstruction. Linked windows, manual layout sizing and explicit sizing overrides survive. Attached agents wait for viewer palette readiness; unrelated and detached programs start without that wait.",
+      "tests": ["test_replacement_preserves_a_linked_window_and_its_sizing_policy", "private_detached_workspace_replays_multiple_windows_and_panes_and_refuses_collision", "test_server_gates_only_wait_for_their_attached_agent_viewer"]
+    },
+    {
       "id": "TERMUPDATE-RETURN-SHELL",
       "contract": "After a non-tmux application exits, captured dedicated return shells remain alive until the replacement is verified and the original terminal is closed. Their identities and child topology are checked again before handover; new jobs refuse closure rather than being interrupted. Native interrupted recovery keeps the original tab open even if its child exits after failure.",
       "tests": ["test_codex_return_shell_is_not_signalled_before_replacement_verification", "test_return_shell_starting_a_job_or_changing_image_blocks_handover", "test_return_shell_ignores_exited_children_waiting_to_be_reaped", "test_return_shell_permission_failure_is_not_treated_as_process_exit", "test_confirmation_names_the_exact_codex_conversation_not_fish_options", "terminal-update-wayland-codex-in-fish", "terminal-update-wayland-late-application-exit"]

@@ -190,7 +190,7 @@ class CodexSessions(unittest.TestCase):
         root = dict(pid=123, foreground=123)
         with self.opened_rollouts(rows) as saved:
             saved.update(cwd=tempfile.gettempdir(), executable="/fixture/codex")
-            with patch.object(worker, "run_tmux", side_effect=lambda server, command, *args: replies[command]), \
+            with patch.object(worker, "run_tmux", side_effect=lambda server, command, *args: "window-size* latest\n" if args[:1] == ("-Aw",) else replies[command]), \
                     patch.object(worker, "process", return_value=root), \
                     patch.object(worker, "foreground", return_value=(root, saved)), \
                     patch.object(worker, "require_dedicated_tree"), \
@@ -452,7 +452,7 @@ class PiSessions(unittest.TestCase):
                    "list-windows": "$1\t@1\t0\tbash\tlayout\t80\t24\t0\n",
                    "list-panes": "@1\t%3\t0\t1\n", "list-clients": "",
                    "display-message": "%3\t100\t0\n", "show-options": "off\n", "show-environment": ""}
-        with patch.object(worker, "run_tmux", side_effect=lambda server, command, *args: replies[command]) as tmux:
+        with patch.object(worker, "run_tmux", side_effect=lambda server, command, *args: "window-size* latest\n" if args[:1] == ("-Aw",) else replies[command]) as tmux:
             plan = worker.server_plan(server, [])
         self.assertEqual(plan["programs"]["%3"]["program"]["session_id"], self.session_id)
         self.assertEqual(worker.server_restart_scope(plan)["panes"][0]["application"], "pi")
@@ -608,7 +608,7 @@ class Guards(unittest.TestCase):
     def test_server_preview_names_the_session_whose_terminal_cannot_be_replaced(self):
         replies = {"list-sessions": "$1\tdiet\t1\t\t@1\n",
                    "list-windows": "$1\t@1\t0\tfish\tlayout\t80\t24\t0\n",
-                   "list-panes": "@1\t%0\t0\t1\n", "list-clients": "123\t$1\tdiet\n"}
+                   "list-panes": "@1\t%0\t0\t1\n", "list-clients": "123\t$1\tdiet\n", "show-options": "window-size* latest\n"}
         with patch.object(worker, "run_tmux", side_effect=lambda server, command, *args: replies[command]), \
                 patch.object(worker, "pane_plan", return_value={}), patch.object(worker, "process", return_value={}), \
                 patch.object(worker, "tab_for_client", side_effect=worker.Refused("Update this xfce4-terminal window first; it lacks the safe tab-replacement API")):
@@ -736,7 +736,8 @@ class RemoteMoshClients(unittest.TestCase):
     def test_server_preview_lists_mosh_disconnects_without_requiring_a_native_tab_or_stopping_work(self):
         replies = {"list-sessions": "$1\tnetmgr\t1\t\t@1\n",
                    "list-windows": "$1\t@1\t0\tfish\tlayout\t80\t24\t0\n",
-                   "list-panes": "@1\t%0\t0\t1\n", "list-clients": "30\t$1\tnetmgr\n", "show-environment": ""}
+                   "list-panes": "@1\t%0\t0\t1\n", "list-clients": "30\t$1\tnetmgr\n", "show-environment": "",
+                   "show-options": "window-size* latest\n"}
         program = dict(program=dict(kind="fish", cwd="/fixture"))
         server = dict(process=dict(pid=100, start=123), socket="/fixture/server.sock", binary="/fixture/tmux")
         with patch.object(worker, "process", side_effect=self.processes.__getitem__), \
@@ -1178,7 +1179,6 @@ class PrivateTmux(unittest.TestCase):
         self.assertEqual(int(self.tmux("display-message", "-p", "#{pid}")), original_pid)
         self.assertTrue(worker.same_process(second["program"]["process"]))
 
-
     def test_shutdown_acknowledgement_loss_still_restores_sessions_after_the_old_server_exits(self):
         plan = dict(self.wait_shells(), input={})
         original = worker.run_tmux
@@ -1356,12 +1356,20 @@ class PrivateTmux(unittest.TestCase):
                 client.wait(timeout=5)
             client.stdin.close()
 
-    def test_linked_windows_are_rejected_without_stopping_a_session(self):
+    def test_replacement_preserves_a_linked_window_and_its_sizing_policy(self):
         self.tmux("new-session", "-d", "-s", "two", "/usr/bin/bash", "--noprofile", "--norc")
         self.tmux("link-window", "-s", "one:0", "-t", "two:2")
-        with self.assertRaisesRegex(worker.Refused, "Linked tmux windows"):
-            worker.server_plan(self.server(), [])
-        self.assertEqual(len(self.tmux("list-sessions", "-F", "#{session_name}").splitlines()), 2)
+        self.tmux("set-option", "-w", "-t", "one:0", "window-size", "smallest")
+        plan = self.wait_shells()
+        self.stop_server(plan["server"])
+        gates, _ = worker.recreate_server(plan, self.root)
+        for gate in gates:
+            gate.touch(mode=0o600, exist_ok=False)
+        def window(target):
+            return self.tmux("display-message", "-p", "-t", target, "#{window_id}:#{pane_id}")
+        self.assertEqual(window("one:0"), window("two:2"))
+        self.assertEqual(self.tmux("show-options", "-Aw", "-t", "two:2", "window-size"), "window-size smallest")
+        self.assertEqual(len(gates), 2)
 
 
 if __name__ == "__main__":

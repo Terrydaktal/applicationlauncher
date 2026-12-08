@@ -90,6 +90,56 @@ fn command_with_timeout(
     String::from_utf8(result.stdout).map_err(|_| "Non-UTF-8 tmux response".into())
 }
 
+type ReplayedWindows = HashMap<String, (String, Vec<String>)>;
+
+fn replay_windows(
+    socket: &Path,
+    pid: i32,
+    (device, inode): (u64, u64),
+    request: serde_json::Value,
+) -> Result<ReplayedWindows, String> {
+    tmux::owned_socket(socket)?;
+    let stat =
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|err| err.to_string())?;
+    let start = stat
+        .rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+        .ok_or("Could not identify the tmux server start time")?;
+    let mut command = Command::new("/usr/bin/python3");
+    command.args(["-I", "-c", crate::lifecycle::TMUX_REPLAY]);
+    command.arg(crate::process::executable_path("tmux").ok_or("tmux is not installed")?);
+    command.arg(socket).args([
+        pid.to_string(),
+        start.into(),
+        device.to_string(),
+        inode.to_string(),
+    ]);
+    let request = request.to_string();
+    if request.len() > 256 * 1024 {
+        return Err("Oversized tmux replay request".into());
+    }
+    let mut offset = 0;
+    while offset < request.len() {
+        let mut end = (offset + 32 * 1024).min(request.len());
+        while !request.is_char_boundary(end) {
+            end -= 1;
+        }
+        command.arg(&request[offset..end]);
+        offset = end;
+    }
+    command.stdin(Stdio::null());
+    let output = crate::process::output_with_timeout(command, Duration::from_secs(12))
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .chars()
+            .take(240)
+            .collect());
+    }
+    serde_json::from_slice(&output.stdout).map_err(|err| err.to_string())
+}
+
 fn sockets(deadline: Instant) -> Vec<(PathBuf, i32)> {
     let mut listing = String::new();
     let Ok(file) = std::fs::File::open("/proc/net/unix") else {
@@ -552,107 +602,65 @@ fn restore_with(
     }
     let mut linked = Vec::new();
     let staged = (|| {
-        let scratch_index = (0..65_536)
-            .rev()
-            .find(|index| !saved.windows.iter().any(|window| window.index == *index))
-            .ok_or("No spare tmux window number")?;
-        call(&[
-            "move-window",
-            "-s",
-            &placeholder,
-            "-t",
-            &format!("{}:{scratch_index}", identity.session_id),
-        ])?;
-        let mut starts = Vec::new();
-        for window in &saved.windows {
-            let target = format!("{}:{}", identity.session_id, window.index);
-            let key = (
+        let key = |source: &str| {
+            (
                 saved.identity.socket_path.clone(),
                 saved.identity.server_pid,
-                window.source.clone(),
-            );
-            if let Some((other_socket, source)) = shared.get(&key)
+                source.to_owned(),
+            )
+        };
+        let mut already_built = HashMap::new();
+        let windows = saved.windows.iter().map(|window| {
+            if let Some((other_socket, source)) = shared.get(&key(&window.source))
                 && *other_socket == socket_id
             {
-                call(&["link-window", "-s", source, "-t", &target])?;
+                already_built.insert(window.source.clone(), source.clone());
+            }
+            serde_json::json!({
+                "source": window.source, "index": window.index.to_string(), "name": window.name,
+                "layout": window.layout, "width": window.width.to_string(), "height": window.height.to_string(),
+                "zoomed": window.zoomed, "size_policy": window.window_size_override,
+                "active": window.panes.iter().position(|pane| pane.active).expect("validated active pane"),
+                "panes": vec![PLACEHOLDER; window.panes.len()],
+            })
+        }).collect::<Vec<_>>();
+        let built = replay_windows(
+            socket,
+            identity.server_pid,
+            socket_id,
+            serde_json::json!({
+                "session": identity.session_id, "placeholder": placeholder, "windows": windows, "linked": already_built,
+            }),
+        )?;
+        let mut starts = Vec::new();
+        for window in &saved.windows {
+            if already_built.contains_key(&window.source) {
                 continue;
             }
-            let response = call(&[
-                "new-window",
-                "-d",
-                "-P",
-                "-F",
-                "#{window_id}\t#{pane_id}",
-                "-t",
-                &target,
-                "-n",
-                &window.name,
-                PLACEHOLDER[0],
-                PLACEHOLDER[1],
-            ])?;
-            let Some((window_id, pane_id)) = response.trim_end().split_once('\t') else {
-                return Err("Could not identify a reconstructed tmux window".into());
-            };
-            if !numeric_id(window_id, '@') || !numeric_id(pane_id, '%') {
-                return Err("Invalid reconstructed tmux window or pane ID".into());
+            let (id, panes) = built
+                .get(&window.source)
+                .ok_or("Missing reconstructed tmux window")?;
+            if panes.len() != window.panes.len() {
+                return Err("Wrong number of reconstructed tmux panes".into());
             }
-            let mut pane_ids = vec![pane_id.to_owned()];
-            for _ in window.panes.iter().skip(1) {
-                let pane = call(&[
-                    "split-window",
-                    "-d",
-                    "-P",
-                    "-F",
-                    "#{pane_id}",
-                    "-t",
-                    window_id,
-                    PLACEHOLDER[0],
-                    PLACEHOLDER[1],
-                ])?;
-                let pane = pane.trim();
-                if !numeric_id(pane, '%') {
-                    return Err("Invalid reconstructed tmux pane ID".into());
-                }
-                pane_ids.push(pane.to_owned());
-            }
-            call(&[
-                "resize-window",
-                "-t",
-                window_id,
-                "-x",
-                &window.width.to_string(),
-                "-y",
-                &window.height.to_string(),
-            ])?;
-            call(&["select-layout", "-t", window_id, &window.layout])?;
-            let active = window
-                .panes
-                .iter()
-                .position(|pane| pane.active)
-                .ok_or("Invalid saved active pane")?;
-            call(&["select-pane", "-t", &pane_ids[active]])?;
-            if window.zoomed {
-                call(&["resize-pane", "-Z", "-t", &pane_ids[active]])?;
-            }
-            // resize-window pins the window to manual. That is only a staging
-            // size for reconstructing the layout, not the viewer sizing policy.
-            match &window.window_size_override {
-                Some(policy) => {
-                    call(&["set-option", "-w", "-t", window_id, "window-size", policy])?
-                }
-                None => call(&["set-option", "-wu", "-t", window_id, "window-size"])?,
-            };
-            linked.push((key, (socket_id, window_id.to_owned())));
-            for (pane, id) in window.panes.iter().zip(pane_ids) {
-                starts.push((window.index, pane, id));
-            }
+            linked.push((key(&window.source), (socket_id, id.clone())));
+            starts.extend(
+                window
+                    .panes
+                    .iter()
+                    .zip(panes)
+                    .map(|(pane, id)| (window.index, pane, id.clone())),
+            );
         }
         call(&[
             "select-window",
             "-t",
             &format!("{}:{}", identity.session_id, saved.active_window),
+            ";",
+            "kill-window",
+            "-t",
+            &placeholder,
         ])?;
-        call(&["kill-window", "-t", &placeholder])?;
         Ok(starts)
     })();
     let starts = match staged {

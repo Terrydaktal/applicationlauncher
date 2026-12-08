@@ -319,6 +319,8 @@ sessions start immediately. If an attached viewer uses an older tmux that
 doesn't report palette readiness, the programs start without confirmation.
 Otherwise they wait up to a shared five seconds for confirmation. Either
 fallback is noted in the restore report.
+Server replacement uses the same window and pane reconstruction and waits for
+attached agents' palettes. Unconfirmed palettes are noted in the restart journal.
 
 New snapshots capture exact Codex, agy and supported Pi identities for
 direct terminals and tmux panes. When a Codex directory is missing, restore

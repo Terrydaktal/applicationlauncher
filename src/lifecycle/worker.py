@@ -42,6 +42,12 @@ _startup = {"__name__": "start_program"}
 exec(START_PROGRAM, _startup)
 title_hint = _startup["title_hint"]
 fish_argv = _startup["fish_argv"]
+_tmux_replay = {"__name__": "tmux_replay"}
+exec(globals().get("_EMBEDDED_TMUX_REPLAY") or Path(__file__).with_name("tmux_replay.py").read_text(), _tmux_replay)
+replay_windows = _tmux_replay["replay_windows"]
+tmux_ids = _tmux_replay["tmux_ids"]
+palette_status = _tmux_replay["palette_status"]
+PALETTE_FORMAT = _tmux_replay["PALETTE_FORMAT"]
 PI_LAUNCHER = AGENT_RECIPES["pi"]["program"]
 PI_STATE_ROOT = ".local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate"
 PI_SESSION_ERROR = "The exact Pi session is unavailable or ambiguous; --session last is not used"
@@ -585,7 +591,7 @@ def execute_locked(plan, system, directory):
             if not same_process(server["process"]) or file_identity(server["binary"]) != server["installed"]:
                 raise Refused("The tmux server or installed replacement changed before shutdown")
             require_server_clients(plan)
-            current_panes = rows(run_tmux(server, "list-panes", "-a", "-F", "#{window_id}\t#{pane_id}\t#{pane_index}\t#{pane_active}"), 4)
+            current_panes = server_panes(server)
             if sorted(current_panes) != sorted(plan["panes"]):
                 raise Refused("The tmux pane topology changed before shutdown")
             for binding, token in leases:
@@ -617,9 +623,7 @@ def execute_locked(plan, system, directory):
             if any(attached.get(clients[row["binding"]["tab_uuid"]]) != row["session_name"] for row in plan["bindings"]):
                 raise Refused("A replacement tmux client attached to the wrong session or failed to attach")
             restart_event(directory, "clients_reattached", clients=clients, pane_map=pane_map)
-            for gate in gates:
-                descriptor = os.open(gate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                os.close(descriptor)
+            release_server_programs(plan, replacement, gates, directory)
             restart_event(directory, "programs_released")
             restoration = verify_server_programs(plan, replacement, pane_map, directory)
             warnings = sum(pane["status"] == "failed" for pane in restoration["panes"])
