@@ -13,6 +13,7 @@ pub(crate) type ProcessTree = (
 pub(crate) struct ProcessStat {
     pub(crate) pid: i32,
     pub(crate) name: String,
+    pub(crate) exited: bool,
     pub(crate) ppid: i32,
     pub(crate) process_group: i32,
     pub(crate) session: i32,
@@ -31,11 +32,12 @@ pub(crate) fn parse_proc_stat(stat_content: &str) -> Option<ProcessStat> {
     let name = left[name_start..].to_string();
 
     let mut tokens = right[1..].split_whitespace();
-    tokens.next()?;
+    let exited = matches!(tokens.next()?, "Z" | "X" | "x");
 
     Some(ProcessStat {
         pid,
         name,
+        exited,
         ppid: tokens.next()?.parse().ok()?,
         process_group: tokens.next()?.parse().ok()?,
         session: tokens.next()?.parse().ok()?,
@@ -82,7 +84,9 @@ pub(crate) fn is_terminal_foreground_process(
     process: &ProcessStat,
     terminal: &ProcessStat,
 ) -> bool {
-    terminal.tty > 0
+    !process.exited
+        && !terminal.exited
+        && terminal.tty > 0
         && terminal.foreground_process_group > 0
         && process.session == terminal.session
         && process.tty == terminal.tty
@@ -157,23 +161,24 @@ pub(crate) fn find_terminal_leaf_with_stat_reader(
 ) -> Option<(i32, String)> {
     // D-Bus can supply the foreground shell itself, not its terminal parent.
     // Keep that shell as the root so every sibling command is considered.
-    let root_pid = if pid_to_name
+    let terminal_stat = if pid_to_name
         .get(&terminal_pid)
         .is_some_and(|name| is_shell(name))
     {
-        terminal_pid
+        stat_for_pid(terminal_pid).filter(|stat| !stat.exited)?
     } else {
-        ppid_to_children
+        let mut candidates = ppid_to_children
             .get(&terminal_pid)?
             .iter()
-            .filter_map(|pid| pid_to_name.get(pid).map(|name| (*pid, name)))
-            .min_by_key(|(pid, name)| (!is_shell(name), *pid))
-            .map(|(pid, _)| pid)?
+            .filter_map(|pid| pid_to_name.get(pid).map(|name| (!is_shell(name), *pid)))
+            .collect::<Vec<_>>();
+        candidates.sort_unstable();
+        candidates
+            .into_iter()
+            .find_map(|(_, pid)| stat_for_pid(pid).filter(|stat| !stat.exited))?
     };
+    let root_pid = terminal_stat.pid;
     let root_name = pid_to_name.get(&root_pid)?.clone();
-    let Some(terminal_stat) = stat_for_pid(root_pid) else {
-        return Some((root_pid, root_name));
-    };
 
     let mut best_foreground = is_terminal_foreground_process(&terminal_stat, &terminal_stat)
         .then(|| (0_usize, root_pid, root_name.clone()));
@@ -338,10 +343,6 @@ pub(crate) fn summarize_command_line(args: &[String]) -> Option<String> {
 
     (!summary.is_empty()).then_some(summary.join(" "))
 }
-pub(crate) fn process_exists(pid: i32) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +489,31 @@ mod tests {
             ),
             Some((20, "fish".into()))
         );
+    }
+
+    #[test]
+    fn exited_children_cannot_replace_the_shell_in_the_window_title() {
+        let shell = parse_proc_stat("20 (fish) S 10 20 20 34840 20").unwrap();
+        let children = HashMap::from([(20, vec![30])]);
+        let names = HashMap::from([(20, "fish".into()), (30, "wl-copy".into())]);
+
+        for (state, expected_pid, expected_name) in [
+            ("Z", 20, "fish"),
+            ("X", 20, "fish"),
+            ("x", 20, "fish"),
+            ("R", 30, "wl-copy"),
+        ] {
+            let child =
+                parse_proc_stat(&format!("30 (wl-copy) {state} 20 20 20 34840 20")).unwrap();
+            assert_eq!(
+                find_terminal_leaf_with_stat_reader(20, &children, &names, |pid| match pid {
+                    20 => Some(shell.clone()),
+                    30 => Some(child.clone()),
+                    _ => None,
+                }),
+                Some((expected_pid, expected_name.into())),
+                "process state {state}",
+            );
+        }
     }
 }

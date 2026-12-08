@@ -4657,6 +4657,7 @@ mod tests {
                 ProcessStat {
                     pid: 2,
                     name: "fish".to_string(),
+                    exited: false,
                     ppid: 1,
                     process_group: 2,
                     session: 2,
@@ -4669,6 +4670,7 @@ mod tests {
                 ProcessStat {
                     pid: 3,
                     name: "fish".to_string(),
+                    exited: false,
                     ppid: 2,
                     process_group: 3,
                     session: 2,
@@ -4681,6 +4683,7 @@ mod tests {
                 ProcessStat {
                     pid: 4,
                     name: "codex".to_string(),
+                    exited: false,
                     ppid: 3,
                     process_group: 4,
                     session: 2,
@@ -4693,6 +4696,7 @@ mod tests {
                 ProcessStat {
                     pid: 5,
                     name: "plasma-browser-".to_string(),
+                    exited: false,
                     ppid: 4,
                     process_group: 5,
                     session: 5,
