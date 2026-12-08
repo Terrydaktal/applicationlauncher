@@ -365,15 +365,20 @@ def inspect(payload, system):
             plan = factory()
             plan["input"] = payload
             plans[identifier] = plan
+            activity_warning = None
             if plan["kind"] == "tmux_server":
                 detail = f"{len(plan['sessions'])} sessions, {len(plan['programs'])} panes, {len(plan['bindings'])} terminal tabs. All are interrupted and recreated; terminal windows stay in place. Scrollback, shell-local state and runtime-only tmux options are not preserved."
+                activity_warning = codex_interruption_note(row["program"] for row in plan["programs"].values())
                 if plan.get("remote_clients"):
                     detail += f" {len(plan['remote_clients'])} remote mosh tmux client(s) will be disconnected, not reattached; reconnect manually after the update."
             elif plan["kind"] == "tmux_client":
                 detail = "Reconnect only this tmux client in the same terminal tab. The server, sessions, pane applications and other clients keep running."
             else:
                 detail = f"Restart {plan['program']['kind']} at {plan['program']['cwd']}. Other terminal windows and tmux panes are left untouched. Shell-local state in this tab/pane is not preserved."
+                activity_warning = codex_interruption_note([plan["program"]])
             action = dict(id=identifier, label=label, eligible=True, message=detail)
+            if activity_warning is not None:
+                action["activity_warning"] = activity_warning
             if plan["kind"] == "tmux_server":
                 action["tmux_server"] = server_restart_scope(plan)
             else:

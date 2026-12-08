@@ -613,6 +613,8 @@ nvtop) restart instead. A direct Codex session must be idle and have an
 identifiable saved conversation. It resumes that exact conversation and
 returns to Fish when Codex exits. A persistent MCP or code-mode helper
 alone is not proof of active work. Busy or unverified targets are refused.
+The same Codex activity check supplies warnings for explicit program-only and
+tmux-server updates, where confirming the action permits interruption.
 
 Supported non-tmux programs include Fish, Bash, Zsh, Codex, htop and nvtop,
 subject to the captured tab and arguments. A non-tmux Pi tab blocks

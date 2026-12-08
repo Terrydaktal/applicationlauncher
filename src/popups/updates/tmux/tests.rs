@@ -31,6 +31,7 @@ fn state() -> State {
                     label: "Update Codex only".into(),
                     eligible: true,
                     message: "not a server action".into(),
+                    activity_warning: None,
                     tmux_server: None,
                     program: None,
                 },
@@ -39,6 +40,7 @@ fn state() -> State {
                     label: "Update server".into(),
                     eligible: true,
                     message: "All sessions will restart".into(),
+                    activity_warning: None,
                     program: None,
                     tmux_server: Some(TmuxServerRestartScope {
                         identity: server,

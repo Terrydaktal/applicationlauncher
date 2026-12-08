@@ -101,6 +101,8 @@ pub struct ApplicationUpdateAction {
     pub eligible: bool,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux_server: Option<TmuxServerRestartScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<ProgramRestartScope>,
@@ -755,6 +757,7 @@ mod tests {
                 label: "Codex".into(),
                 eligible: true,
                 message: "fixture".into(),
+                activity_warning: None,
                 tmux_server: None,
                 program: None,
             }];

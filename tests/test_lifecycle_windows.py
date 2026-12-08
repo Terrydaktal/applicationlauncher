@@ -226,7 +226,7 @@ class SharedAdapters(unittest.TestCase):
             if pid not in processes: raise ProcessLookupError(pid)
             return processes[pid]
         job = window.WindowUpdate({}, object(), "/not-used")
-        with patch.object(window, "require_idle_codex"), patch.object(job, "event"), \
+        with patch.object(worker, "require_idle_codex"), patch.object(job, "event"), \
                 patch.object(worker, "stop_program") as stop, \
                 patch.object(worker, "process", side_effect=process), \
                 patch.object(worker, "children", side_effect=lambda pid: [50] if pid == 40 else []), \

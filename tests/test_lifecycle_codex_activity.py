@@ -52,13 +52,14 @@ class CodexActivity(unittest.TestCase):
         return path
 
     def require_idle(self):
-        window.require_idle_codex(self.program, self.proc)
+        with patch.object(worker, "codex_activity", return_value=worker.codex_activity(self.program, self.proc)):
+            worker.require_idle_codex(self.program)
         self.stop_program.assert_not_called()
 
     def capture(self, child_pids):
         stack = self.enterContext(ExitStack())
-        guard = window.require_idle_codex
-        stack.enter_context(patch.object(window, "require_idle_codex", side_effect=lambda program: guard(program, self.proc)))
+        detect = worker.codex_activity
+        stack.enter_context(patch.object(worker, "codex_activity", side_effect=lambda program: detect(program, self.proc)))
         stack.enter_context(patch.object(worker, "foreground", return_value=(self.saved, self.saved)))
         stack.enter_context(patch.object(worker, "children", return_value=child_pids))
         stack.enter_context(patch.object(worker, "program_plan", return_value=self.program))
@@ -164,11 +165,25 @@ class CodexActivity(unittest.TestCase):
         large = json.dumps(dict(type="response_item", payload="x" * (2 * 1024 * 1024))).encode() + b"\n"
         terminal = json.dumps(event("task_complete")).encode() + b"\n"
         data = header + large + terminal
-        identity, parent, idle, used = window.codex_rollout_idle(io.BytesIO(data), len(data), 8 * 1024 * 1024)
+        identity, parent, idle, used = worker.codex_rollout_idle(io.BytesIO(data), len(data), 8 * 1024 * 1024)
         self.assertEqual((identity, parent, idle), (ROOT, None, True))
         self.assertLessEqual(used, len(header) + 1024 * 1024)
         data = header + terminal + large
-        self.assertIsNone(window.codex_rollout_idle(io.BytesIO(data), len(data), 8 * 1024 * 1024)[2])
+        self.assertIsNone(worker.codex_rollout_idle(io.BytesIO(data), len(data), 8 * 1024 * 1024)[2])
+
+    def test_confirmed_scope_warns_about_busy_and_unverified_codex_without_refusing(self):
+        detect = worker.codex_activity
+        with self.main.open("a") as stream:
+            stream.write(json.dumps(event("turn_started")) + "\n")
+        with patch.object(worker, "codex_activity",
+                          side_effect=lambda program, **options: detect(program, self.proc, **options)):
+            self.assertIn("1 Codex session(s) working may be interrupted", worker.codex_interruption_note([self.program]))
+            with self.assertRaisesRegex(worker.Refused, "working on a turn"):
+                worker.require_idle_codex(self.program)
+            self.main.unlink()
+            self.assertIn("unverified activity", worker.codex_interruption_note([self.program]))
+            with self.assertRaisesRegex(worker.Refused, "could not be verified"):
+                worker.require_idle_codex(self.program)
 
 
 if __name__ == "__main__":

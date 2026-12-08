@@ -143,6 +143,9 @@ fn preview(ui: &mut egui::Ui, state: &State) {
             match verified_action(state) {
                 Ok(action) => {
                     let scope = action.tmux_server.as_ref().unwrap();
+                    if let Some(warning) = &action.activity_warning {
+                        ui.colored_label(egui::Color32::LIGHT_RED, warning);
+                    }
                     ui.label(format!(
                         "{} sessions, {} tmux windows, {} panes, {} attached terminal tabs",
                         scope.sessions.len(),

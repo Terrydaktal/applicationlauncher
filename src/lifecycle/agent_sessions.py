@@ -127,6 +127,122 @@ def codex_index_directory(saved, session):
         return None
 
 
+def codex_rollout_idle(stream, size, budget):
+    header = stream.readline(min(budget, 1024 * 1024) + 1)
+    if len(header) > min(budget, 1024 * 1024) or not header.endswith(b"\n"):
+        raise ValueError("Incomplete rollout header")
+    identity, parent = rollout_session_identity(json.loads(header))
+    start = max(len(header), size - min(budget - len(header), 1024 * 1024))
+    if start > len(header):
+        stream.seek(start - 1)
+        partial = stream.read(1) != b"\n"
+    else:
+        stream.seek(start)
+        partial = False
+    data = stream.read(size - start)
+    if data and not data.endswith(b"\n"):
+        raise ValueError("Codex is still publishing its activity")
+    lines = data.splitlines()
+    if partial:
+        lines = lines[1:]
+    idle = True if start == len(header) else None
+    for line in reversed(lines):
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            raise ValueError("Invalid activity record")
+        payload = row.get("payload")
+        if row.get("type") != "event_msg" or not isinstance(payload, dict):
+            continue
+        event = payload.get("type")
+        if event in {"task_started", "turn_started", "user_message"}:
+            idle = False
+            break
+        if event in {"task_complete", "turn_complete", "turn_aborted"}:
+            idle = True
+            break
+    return identity, parent, idle, len(header) + len(data)
+
+
+def codex_activity(program, proc_root=Path("/proc"), *, deadline=None):
+    """Classify a verified live session without deciding whether to interrupt it."""
+    deadline = time.monotonic() + 1 if deadline is None else deadline
+    try:
+        if time.monotonic() >= deadline:
+            return "unknown"
+        saved, root = program["process"], program["argv"][2]
+        if not same_process(saved) or session_id(saved) != root:
+            return "unknown"
+        budget, rollouts, stamps = 8 * 1024 * 1024, {}, []
+        def stamp(value):
+            return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns
+        for index, entry in enumerate((proc_root / str(saved["pid"]) / "fd").iterdir()):
+            if index >= 512 or time.monotonic() > deadline:
+                return "unknown"
+            try:
+                target = Path(os.readlink(entry).removesuffix(" (deleted)"))
+                if not target.name.startswith("rollout-") or target.suffix != ".jsonl":
+                    continue
+                descriptor = os.open(entry, os.O_RDONLY | os.O_NONBLOCK)
+            except FileNotFoundError:
+                continue
+            with os.fdopen(descriptor, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                        or budget <= 0 or len(rollouts) >= 64):
+                    return "unknown"
+                identity, parent, idle, used = codex_rollout_idle(stream, before.st_size, budget)
+                after = os.fstat(stream.fileno())
+            if stamp(before) != stamp(after):
+                return "unknown"
+            observed = (parent, idle, stamp(after))
+            if identity in rollouts and rollouts[identity] != observed:
+                return "unknown"
+            rollouts[identity] = observed
+            stamps.append((entry, stamp(after)))
+            budget -= used
+        if root not in rollouts or rollouts[root][0] is not None:
+            return "unknown"
+        for identity, (_, idle, _) in rollouts.items():
+            seen, cursor = set(), identity
+            while cursor != root:
+                if cursor in seen or cursor not in rollouts:
+                    return "unknown"
+                seen.add(cursor)
+                cursor = rollouts[cursor][0]
+            if idle is None:
+                return "unknown"
+        if (not same_process(saved) or time.monotonic() > deadline
+                or any(stamp(os.stat(entry)) != expected for entry, expected in stamps)):
+            return "unknown"
+    except (OSError, ValueError, KeyError, IndexError, TypeError, Refused):
+        return "unknown"
+    return "busy" if any(not row[1] for row in rollouts.values()) else "idle"
+
+
+def require_idle_codex(program):
+    if program["kind"] != "codex":
+        return
+    activity = codex_activity(program)
+    if activity == "busy":
+        raise Refused("Codex is working on a turn or tool; finish or cancel it before updating this terminal")
+    if activity != "idle":
+        raise Refused("Codex activity could not be verified; retry when it is idle")
+
+
+def codex_interruption_note(programs):
+    # Explicit program/server updates can interrupt work after confirmation.
+    # A bulk preview does not spend a fresh activity timeout on every pane.
+    deadline = time.monotonic() + 1
+    activity = [codex_activity(program, deadline=deadline)
+                for program in programs if program["kind"] == "codex"]
+    messages = []
+    for state, label in (("busy", "working"), ("unknown", "with unverified activity")):
+        count = activity.count(state)
+        if count:
+            messages.append(f"{count} Codex session(s) {label}")
+    return (" and ".join(messages) + " may be interrupted." if messages else None)
+
+
 def codex_options(arguments):
     result, index = [], 1
     values = {"-m", "--model", "-p", "--profile", "-c", "--config", "--sandbox", "-a", "--ask-for-approval"}
