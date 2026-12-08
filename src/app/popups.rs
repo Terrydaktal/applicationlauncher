@@ -2414,60 +2414,7 @@ fn window_desktop_candidate<'a>(
     apps: &'a [AppInfo],
     window: &WindowInfo,
 ) -> Option<(&'a AppInfo, bool)> {
-    if let Some(name) = window.desktop_file_name.as_deref() {
-        let mut entries = apps.iter().filter(|entry| {
-            entry.desktop_file_path.to_str() == Some(name)
-                || entry
-                    .desktop_file_path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    == Some(name.trim_end_matches(".desktop"))
-        });
-        if let Some(entry) = entries.next() {
-            // A declared basename can match multiple XDG entries. Do not
-            // silently select whichever happened to be enumerated first.
-            return entries.next().is_none().then_some((entry, true));
-        }
-    }
-    let mut keys = Vec::new();
-    let class = window.class.trim();
-    if !class.is_empty() {
-        keys.push(normalize_app_match_key(class));
-        if let Some(segment) = class.rsplit('.').next() {
-            keys.push(normalize_app_match_key(segment));
-        }
-    }
-    if let Some(name) = window
-        .exe_path
-        .as_ref()
-        .and_then(|path| path.file_name())
-        .and_then(|name| name.to_str())
-    {
-        keys.push(normalize_app_match_key(name));
-    }
-    if let Some(name) = &window.active_process {
-        keys.push(normalize_app_match_key(name));
-    }
-    keys.retain(|key| !key.is_empty());
-    let mut best = None;
-    let mut ambiguous = false;
-    for entry in apps {
-        let Some(score) =
-            best_app_match_score(&keys, entry).map(|score| (score, entry.is_settings_module))
-        else {
-            continue;
-        };
-        match best {
-            None => best = Some((entry, score)),
-            Some((_, previous)) if score < previous => {
-                best = Some((entry, score));
-                ambiguous = false;
-            }
-            Some((_, previous)) if score == previous => ambiguous = true,
-            _ => {}
-        }
-    }
-    best.filter(|_| !ambiguous).map(|(entry, _)| (entry, false))
+    super::desktop_match::for_window(apps, window).candidate()
 }
 
 fn process_desktop_candidate<'a>(

@@ -16,75 +16,44 @@ impl App {
         ctx.request_repaint();
     }
 
-    pub(super) fn open_window_for_app_and_exit(&self, app: &AppInfo, ctx: &egui::Context) {
-        let Some(window_id) = self
-            .windows
-            .iter()
-            .find(|window| {
-                self.desktop_file_path_for_window(window).as_ref() == Some(&app.desktop_file_path)
-            })
-            .map(|window| window.id.clone())
-        else {
-            return;
-        };
+    pub(super) fn window_for_app(&self, app: &AppInfo) -> Option<&WindowInfo> {
+        self.windows.iter().find(|window| {
+            self.desktop_file_path_for_window(window).as_ref() == Some(&app.desktop_file_path)
+        })
+    }
 
-        self.activate_and_exit(window_id, ctx);
+    pub(super) fn open_window_for_app_and_exit(&self, app: &AppInfo, ctx: &egui::Context) {
+        if let Some(window) = self.window_for_app(app) {
+            self.activate_and_exit(window.id.clone(), ctx);
+        }
     }
 
     pub(super) fn open_or_launch_app_and_exit(&self, app: &AppInfo, ctx: &egui::Context) {
-        if self.windows.iter().any(|window| {
-            self.desktop_file_path_for_window(window).as_ref() == Some(&app.desktop_file_path)
-        }) {
-            self.open_window_for_app_and_exit(app, ctx);
+        if let Some(window) = self.window_for_app(app) {
+            self.activate_and_exit(window.id.clone(), ctx);
         } else {
             self.launch_app_and_exit(app, ctx);
         }
     }
 
     pub(super) fn find_app_for_window<'a>(&'a self, win: &WindowInfo) -> Option<&'a AppInfo> {
-        let mut window_keys = Vec::new();
-
-        let class = win.class.trim();
-        if !class.is_empty() {
-            window_keys.push(normalize_app_match_key(class));
-            if let Some(last_segment) = class.rsplit('.').next() {
-                window_keys.push(normalize_app_match_key(last_segment));
-            }
-        }
-
-        if let Some(path) = &win.exe_path {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                window_keys.push(normalize_app_match_key(name));
-            }
-        }
-
-        if let Some(proc_name) = &win.active_process {
-            window_keys.push(normalize_app_match_key(proc_name));
-        }
-
-        window_keys.retain(|key| !key.is_empty());
-        if window_keys.is_empty() {
-            return None;
-        }
-
-        self.apps
-            .iter()
-            .filter_map(|app| best_app_match_score(&window_keys, app).map(|score| (app, score)))
-            .min_by_key(|(app, score)| (*score, app.is_settings_module))
+        super::desktop_match::for_window(&self.apps, win)
+            .candidate()
             .map(|(app, _)| app)
     }
 
     pub(super) fn desktop_file_path_for_window(&self, win: &WindowInfo) -> Option<PathBuf> {
-        if let Some(path) = win
-            .desktop_file_name
-            .as_deref()
-            .and_then(resolve_desktop_file_path)
-        {
-            return Some(path);
+        use super::desktop_match::DesktopMatch;
+        match super::desktop_match::for_window(&self.apps, win) {
+            DesktopMatch::Declared(app) | DesktopMatch::Unique(app) => {
+                Some(app.desktop_file_path.clone())
+            }
+            DesktopMatch::Ambiguous => None,
+            DesktopMatch::Missing => win
+                .desktop_file_name
+                .as_deref()
+                .and_then(resolve_desktop_file_path),
         }
-
-        self.find_app_for_window(win)
-            .map(|app| app.desktop_file_path.clone())
     }
 
     pub(super) fn launch_window_app_and_exit(&self, win: &WindowInfo, ctx: &egui::Context) {

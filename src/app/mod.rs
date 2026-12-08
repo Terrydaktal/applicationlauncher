@@ -1,4 +1,5 @@
 mod commands;
+mod desktop_match;
 mod feed;
 mod helpers;
 mod input;
