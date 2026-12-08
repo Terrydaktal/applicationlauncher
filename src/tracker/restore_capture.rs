@@ -1,4 +1,3 @@
-use std::process::Command;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -6,7 +5,7 @@ use serde::Deserialize;
 use super::{RestoreSpec, SavedAgent, TrackedWindow};
 
 const MAX_AGENTS: usize = 512;
-const WORKER: &str = include_str!("../lifecycle/worker.py");
+use crate::lifecycle::WORKER;
 
 #[derive(Deserialize)]
 pub(super) struct AgentCapture {
@@ -44,8 +43,10 @@ pub(super) fn inspect<'a>(
     let Ok(input) = serde_json::to_string(&requests) else {
         return Vec::new();
     };
-    let mut command = Command::new("/usr/bin/python3");
-    command.args(["-I", "-c", WORKER, "snapshot-agents", &input]);
+    let Ok(mut command) = crate::lifecycle::python_script(WORKER) else {
+        return Vec::new();
+    };
+    command.args(["snapshot-agents", &input]);
     let Ok(output) = crate::process::output_with_timeout(command, Duration::from_secs(2)) else {
         return Vec::new();
     };

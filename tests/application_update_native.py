@@ -49,7 +49,7 @@ def session(binary):
         path.chmod(0o600)
         with open(path, "rb") as stream:
             os.fsync(stream.fileno())
-        result = subprocess.run([sys.executable, "-I", "-c", (source / "src/lifecycle/worker.py").read_text(), "run", str(path)],
+        result = subprocess.run([sys.executable, "-I", str(source / "src/lifecycle/worker.py"), "run", str(path)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         if result.returncode:
             fresh = worker.inspect(plan["input"], system)

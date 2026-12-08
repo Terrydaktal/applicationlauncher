@@ -4,7 +4,6 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -12,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::tracker::{TerminalUpgradePhase, TrackedWindow};
 
-const WORKER: &str = include_str!("worker.py");
+use super::WORKER;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TmuxServerIdentity {
@@ -530,8 +529,8 @@ fn write_private(path: &Path, value: &serde_json::Value) -> Result<(), String> {
 }
 
 fn run_worker(mode: &str, input: &Path, timeout: Duration) -> Result<serde_json::Value, String> {
-    let mut command = Command::new("/usr/bin/python3");
-    command.arg("-I").arg("-c").arg(WORKER).arg(mode).arg(input);
+    let mut command = super::python_script(WORKER)?;
+    command.arg(mode).arg(input);
     let output =
         crate::process::output_with_timeout(command, timeout).map_err(|error| error.to_string())?;
     if output.stdout.len() > 2 * 1024 * 1024 {

@@ -18,6 +18,16 @@ pub mod timing;
 pub const PATH: &str = "/Lifecycle";
 pub const INTERFACE: &str = "com.terrydaktal.ApplicationLauncher.Lifecycle1";
 const LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const WORKER: &str = concat!(
+    "_EMBEDDED_AGENT_SESSIONS = r'''",
+    include_str!("agent_sessions.py"),
+    "'''\n_EMBEDDED_PROGRAM_RESTART = r'''",
+    include_str!("program_restart.py"),
+    "'''\n_EMBEDDED_TMUX_UPDATE = r'''",
+    include_str!("tmux_update.py"),
+    "'''\n",
+    include_str!("worker.py")
+);
 
 pub fn build_info() -> &'static str {
     include_str!(concat!(env!("OUT_DIR"), "/lifecycle/manifest.json"))
@@ -277,7 +287,7 @@ pub fn worker_command(mode: &str, request: &Path) -> Result<Command, String> {
     read_private(request)?;
     let code = format!(
         "import sys, types\nm=types.ModuleType('lifecycle_worker');sys.modules[m.__name__]=m\nexec({:?},m.__dict__)\nw=types.ModuleType('lifecycle_window');sys.modules[w.__name__]=w\nexec({:?},w.__dict__)\ne=types.ModuleType('lifecycle_external');sys.modules[e.__name__]=e\ne.PLACEMENT_JS={:?}\nexec({:?},e.__dict__)\nexec({:?})",
-        include_str!("worker.py"),
+        WORKER,
         include_str!(concat!(env!("OUT_DIR"), "/lifecycle/window.py")),
         include_str!("placement.js"),
         include_str!(concat!(env!("OUT_DIR"), "/lifecycle/external.py")),
@@ -288,6 +298,12 @@ pub fn worker_command(mode: &str, request: &Path) -> Result<Command, String> {
         "import sys,types\nt=types.ModuleType('lifecycle_timing');sys.modules[t.__name__]=t\nexec({:?},t.__dict__)\n{code}",
         include_str!("timing.py")
     );
+    let mut command = python_script(&code)?;
+    command.arg(mode).arg(request);
+    Ok(command)
+}
+
+pub(crate) fn python_script(code: &str) -> Result<Command, String> {
     // Keep the PTY on stdin for startup gates. The anonymous script file avoids
     // Linux's per-argument limit without creating writable module files.
     let descriptor =
@@ -307,9 +323,7 @@ pub fn worker_command(mode: &str, request: &Path) -> Result<Command, String> {
     let mut command = Command::new("/usr/bin/python3");
     command
         .arg("-I")
-        .arg(format!("/proc/self/fd/{}", script.as_raw_fd()))
-        .arg(mode)
-        .arg(request);
+        .arg(format!("/proc/self/fd/{}", script.as_raw_fd()));
     unsafe {
         command.pre_exec(move || {
             if libc::fcntl(script.as_raw_fd(), libc::F_SETFD, 0) < 0 {
