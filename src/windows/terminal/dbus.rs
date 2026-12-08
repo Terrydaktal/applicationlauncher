@@ -1,108 +1,6 @@
-use std::time::Duration;
-
-pub(crate) fn terminal_dbus_string(
-    values: &HashMap<String, zbus::zvariant::OwnedValue>,
-    key: &str,
-) -> Option<String> {
-    let value = zbus::zvariant::Value::try_from(values.get(key)?).ok()?;
-    value.downcast_ref::<String>().ok()
-}
-
-pub(crate) fn terminal_dbus_bool(
-    values: &HashMap<String, zbus::zvariant::OwnedValue>,
-    key: &str,
-) -> Option<bool> {
-    let value = zbus::zvariant::Value::try_from(values.get(key)?).ok()?;
-    value.downcast_ref::<bool>().ok()
-}
-
-pub(crate) fn terminal_dbus_u32(
-    values: &HashMap<String, zbus::zvariant::OwnedValue>,
-    key: &str,
-) -> Option<u32> {
-    let value = zbus::zvariant::Value::try_from(values.get(key)?).ok()?;
-    value.downcast_ref::<u32>().ok()
-}
-
-pub(crate) fn parse_terminal_dbus_records(
-    records: Vec<HashMap<String, zbus::zvariant::OwnedValue>>,
-) -> Vec<TerminalDbusRecord> {
-    records
-        .into_iter()
-        .filter_map(|values| {
-            let tab_uuid = terminal_dbus_string(&values, "tab_uuid")?;
-            if tab_uuid.is_empty() {
-                return None;
-            }
-
-            Some(TerminalDbusRecord {
-                terminal_pid: 0,
-                window_uuid: terminal_dbus_string(&values, "window_uuid").unwrap_or_default(),
-                tab_uuid,
-                active: terminal_dbus_bool(&values, "active").unwrap_or(false),
-                window_title: terminal_dbus_string(&values, "window_title").unwrap_or_default(),
-                working_directory: terminal_dbus_string(&values, "working_directory")
-                    .unwrap_or_default(),
-                child_pid: terminal_dbus_u32(&values, "child_pid").unwrap_or(0),
-                foreground_pid: terminal_dbus_u32(&values, "foreground_pid").unwrap_or(0),
-                foreground_pgid: terminal_dbus_u32(&values, "foreground_pgid").unwrap_or(0),
-                pty: terminal_dbus_string(&values, "pty").unwrap_or_default(),
-            })
-        })
-        .collect()
-}
-
-pub(crate) fn fetch_terminal_dbus_records() -> Result<Vec<TerminalDbusRecord>, String> {
-    let connection = zbus::blocking::connection::Builder::session()
-        .map_err(|err| format!("Could not connect to the session D-Bus: {err}"))?
-        .method_timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|err| format!("Could not connect to the session D-Bus: {err}"))?;
-    let dbus_proxy = zbus::blocking::Proxy::new(
-        &connection,
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-    )
-    .map_err(|err| format!("Could not create the session D-Bus client: {err}"))?;
-    let names: Vec<String> = dbus_proxy
-        .call("ListNames", &())
-        .map_err(|err| format!("Could not enumerate session D-Bus names: {err}"))?;
-
-    let mut records = Vec::new();
-    let mut services = terminal_dbus_service_names(names);
-    services.sort();
-    services.dedup();
-    for service in services {
-        let terminal_pid = dbus_proxy
-            .call::<_, _, u32>("GetConnectionUnixProcessID", &(service.as_str(),))
-            .unwrap_or(0);
-        let Ok(proxy) = zbus::blocking::Proxy::new(
-            &connection,
-            service.as_str(),
-            TERMINAL_DBUS_PATH,
-            TERMINAL_DBUS_INTERFACE,
-        ) else {
-            continue;
-        };
-        let Ok(raw_records) = proxy
-            .call::<_, _, Vec<HashMap<String, zbus::zvariant::OwnedValue>>>("ListTerminals", &())
-        else {
-            continue;
-        };
-        let mut service_records = parse_terminal_dbus_records(raw_records);
-        for record in &mut service_records {
-            record.terminal_pid = terminal_pid;
-        }
-        records.extend(service_records);
-    }
-    records.sort_by(|left, right| left.tab_uuid.cmp(&right.tab_uuid));
-    records.dedup_by(|left, right| left.tab_uuid == right.tab_uuid);
-    (!records.is_empty())
-        .then_some(records)
-        .ok_or_else(|| "XFCE4 Terminal's metadata API is unavailable".to_string())
-}
-
+pub(crate) use applicationlauncher::terminal_dbus::{
+    fetch_terminal_dbus_records, parse_terminal_dbus_records, terminal_dbus_service_names,
+};
 pub(crate) fn terminal_record_for_window<'a>(
     terminal_pid: i32,
     raw_title: &str,
@@ -121,14 +19,12 @@ pub(crate) fn terminal_record_for_window<'a>(
             return process_records.into_iter().next();
         }
 
-        let normalized_title = normalize_window_sort_title(raw_title);
-        let mut title_matches = process_records.into_iter().filter(|record| {
-            !normalized_title.is_empty()
-                && normalize_window_sort_title(&record.window_title) == normalized_title
-        });
-        if let Some(matched) = title_matches.next()
-            && title_matches.next().is_none()
-        {
+        if let Ok(matched) = unique_titled_tab(
+            process_records,
+            |record| record,
+            raw_title,
+            normalize_window_sort_title,
+        ) {
             return Some(matched);
         }
     }
@@ -136,31 +32,19 @@ pub(crate) fn terminal_record_for_window<'a>(
     terminal_record_for_window_title(raw_title, records)
 }
 
-pub(crate) fn terminal_dbus_service_names(names: Vec<String>) -> Vec<String> {
-    names
-        .into_iter()
-        .filter(|name| {
-            name == TERMINAL_DBUS_SERVICE || name.starts_with("org.xfce.Terminal5.Instance.")
-        })
-        .collect()
-}
-
 pub(crate) fn terminal_record_for_window_title<'a>(
     raw_title: &str,
     records: &'a [TerminalDbusRecord],
 ) -> Option<&'a TerminalDbusRecord> {
-    let normalized_title = normalize_window_sort_title(raw_title);
-    if normalized_title.is_empty() {
-        return None;
-    }
-
-    let mut matches = records.iter().filter(|record| {
-        record.active
-            && normalize_window_sort_title(&record.window_title) == normalized_title
-            && (record.child_pid > 0 || record.foreground_pid > 0)
-    });
-    let matched = matches.next()?;
-    matches.next().is_none().then_some(matched)
+    unique_titled_tab(
+        records
+            .iter()
+            .filter(|record| record.child_pid > 0 || record.foreground_pid > 0),
+        |record| record,
+        raw_title,
+        normalize_window_sort_title,
+    )
+    .ok()
 }
 
 pub(crate) fn terminal_server_has_dbus_records(
@@ -282,9 +166,7 @@ pub(crate) fn select_terminal_tab(
     Ok(best.tab_uuid.clone())
 }
 use crate::models::{TerminalDbusRecord, TerminalWindowIdentity, WindowInfo};
-use crate::{
-    TERMINAL_DBUS_INTERFACE, TERMINAL_DBUS_PATH, TERMINAL_DBUS_SERVICE,
-    normalize_window_sort_title, process_pty_path, read_process_stat,
-};
+use crate::{normalize_window_sort_title, process_pty_path, read_process_stat};
+use applicationlauncher::terminal_dbus::unique_titled_tab;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

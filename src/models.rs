@@ -63,19 +63,7 @@ pub struct WindowIconCacheKey {
     pub executable: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TerminalDbusRecord {
-    pub terminal_pid: u32,
-    pub window_uuid: String,
-    pub tab_uuid: String,
-    pub active: bool,
-    pub window_title: String,
-    pub working_directory: String,
-    pub child_pid: u32,
-    pub foreground_pid: u32,
-    pub foreground_pgid: u32,
-    pub pty: String,
-}
+pub use applicationlauncher::terminal_dbus::TerminalDbusRecord;
 
 #[derive(Clone, Debug, Default)]
 pub struct TerminalWindowIdentity {

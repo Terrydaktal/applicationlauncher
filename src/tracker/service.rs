@@ -7,6 +7,10 @@ use std::os::unix::fs::PermissionsExt;
 
 use zbus::interface;
 
+mod attention;
+use attention::{attention_signature, is_attention_terminal};
+#[cfg(test)]
+use attention::{normalized_terminal_title, terminal_dbus_service_names};
 mod reconciliation;
 use reconciliation::restore_report_succeeded;
 #[cfg(test)]
@@ -35,7 +39,6 @@ const KGLOBALACCEL_SERVICE: &str = "org.kde.kglobalaccel";
 const KGLOBALACCEL_PATH: &str = "/kglobalaccel";
 const KGLOBALACCEL_INTERFACE: &str = "org.kde.KGlobalAccel";
 const KGLOBALACCEL_SET_PRESENT: u32 = 2;
-const TERMINAL_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
 const ATTENTION_RECHECK_DELAY: Duration = Duration::from_secs(5);
 const ATTENTION_RETRY_BASE_MS: u64 = 750;
 const ATTENTION_RETRY_MAX_EXPONENT: u8 = 6;
@@ -1423,73 +1426,6 @@ impl Runtime {
         }
     }
 
-    fn process_attention(&self) {
-        let targets = {
-            let mut state = self.0.state.lock().unwrap();
-            if !state.auto_enter_enabled {
-                return;
-            }
-            let now = Instant::now();
-            let State {
-                windows,
-                attention,
-                terminal_upgrade_windows,
-                ..
-            } = &mut *state;
-            reconcile_attention_states(windows, attention, now);
-            applicationlauncher::observe! { crate::observability::set_gauge(
-                crate::observability::Gauge::AttentionPending,
-                attention.len(),
-            ); }
-            attention
-                .iter()
-                .filter_map(|(id, attention)| {
-                    let window = windows.get(id)?;
-                    (attention.due <= now && !terminal_upgrade_windows.contains(id))
-                        .then_some(window.clone())
-                })
-                .collect::<Vec<_>>()
-        };
-        for window in targets {
-            applicationlauncher::observe! { crate::observability::increment(crate::observability::Counter::AttentionAttempts); }
-            let result = send_enter_to_terminal(&window);
-            applicationlauncher::observe! { crate::observability::record_boundary(
-                crate::replay::BoundaryKind::Attention,
-                "send-enter",
-                &serde_json::json!({
-                    "window_id": window.id,
-                    "succeeded": result.is_ok(),
-                    "error": result.as_ref().err().map(ToString::to_string),
-                })
-                .to_string(),
-            ); }
-            if result.is_err() {
-                applicationlauncher::observe! { crate::observability::increment(crate::observability::Counter::AttentionFailures); }
-            }
-            let mut state = self.0.state.lock().unwrap();
-            if !state
-                .windows
-                .get(&window.id)
-                .is_some_and(is_attention_terminal)
-            {
-                state.attention.remove(&window.id);
-                continue;
-            }
-            if let Some(attention) = state.attention.get_mut(&window.id) {
-                let signature = attention_signature(&window);
-                if attention.signature == signature {
-                    record_attention_attempt(attention, Instant::now(), result.is_ok());
-                }
-            }
-            if let Err(err) = result {
-                applicationlauncher::diagnostic_log!(
-                    "Automatic terminal Enter failed for {}: {err}",
-                    window.title
-                );
-            }
-        }
-    }
-
     fn reconcile_stale_kwin_windows(&self) -> Result<usize, String> {
         let ids = {
             let state = self.0.state.lock().unwrap();
@@ -1528,30 +1464,6 @@ impl Runtime {
         }
         Ok(stale_ids.len())
     }
-}
-
-fn is_attention_terminal(window: &TrackedWindow) -> bool {
-    window
-        .class
-        .to_lowercase()
-        .replace(['-', '_'], "")
-        .contains("xfce4terminal")
-        && window.title.to_lowercase().contains("action required")
-}
-
-fn attention_signature(window: &TrackedWindow) -> String {
-    let title = window.title.to_lowercase();
-    let Some(action_start) = title.find("action required") else {
-        return String::new();
-    };
-
-    title[action_start..]
-        .chars()
-        .filter(|character| !('\u{2800}'..='\u{28ff}').contains(character))
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn is_live_only_window(window: &TrackedWindow) -> bool {
@@ -1613,145 +1525,6 @@ fn retain_normal_geometry(incoming: &mut TrackedWindow, previous: Option<&Tracke
     }
 }
 
-fn normalized_terminal_title(title: &str) -> String {
-    title
-        .chars()
-        .filter(|character| !matches!(*character as u32, 0x2800..=0x28ff))
-        .collect::<String>()
-        .replace("[ ! ]", "")
-        .replace("[ . ]", "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
-fn terminal_dbus_service_names(names: Vec<String>) -> Vec<String> {
-    let mut services = names
-        .into_iter()
-        .filter(|name| {
-            name == "org.xfce.Terminal5" || name.starts_with("org.xfce.Terminal5.Instance.")
-        })
-        .collect::<Vec<_>>();
-    services.sort();
-    services.dedup();
-    services
-}
-
-fn dbus_string(values: &HashMap<String, zbus::zvariant::OwnedValue>, key: &str) -> Option<String> {
-    let value = zbus::zvariant::Value::try_from(values.get(key)?).ok()?;
-    value.downcast_ref::<String>().ok()
-}
-
-fn dbus_bool(values: &HashMap<String, zbus::zvariant::OwnedValue>, key: &str) -> Option<bool> {
-    let value = zbus::zvariant::Value::try_from(values.get(key)?).ok()?;
-    value.downcast_ref::<bool>().ok()
-}
-
-fn send_enter_to_terminal(window: &TrackedWindow) -> Result<(), String> {
-    #[cfg(feature = "diagnostic-build")]
-    let operation_id = crate::observability::next_operation_id();
-    #[cfg(feature = "diagnostic-build")]
-    if crate::replay::environment_should_inject(
-        crate::replay::FaultPoint::TerminalSendFailure,
-        operation_id,
-    ) {
-        let error = "fault injection: terminal SendEnter failure".to_string();
-        applicationlauncher::observe! { crate::observability::record_boundary(
-            crate::replay::BoundaryKind::FaultInjection,
-            "terminal-send-failure",
-            &serde_json::json!({ "operation_id": operation_id }).to_string(),
-        ); }
-        return Err(error);
-    }
-    let connection = zbus::blocking::connection::Builder::session()
-        .map_err(|err| err.to_string())?
-        .method_timeout(TERMINAL_DBUS_TIMEOUT)
-        .build()
-        .map_err(|err| err.to_string())?;
-    let dbus_proxy = zbus::blocking::Proxy::new(
-        &connection,
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-    )
-    .map_err(|err| err.to_string())?;
-    let names: Vec<String> = dbus_proxy
-        .call("ListNames", &())
-        .map_err(|err| err.to_string())?;
-    let services = terminal_dbus_service_names(names);
-    if services.is_empty() {
-        return Err("No XFCE4 Terminal D-Bus services are available".to_string());
-    }
-
-    let wanted = normalized_terminal_title(&window.title);
-    let mut matches = Vec::new();
-    for service in services {
-        let Ok(proxy) = zbus::blocking::Proxy::new(
-            &connection,
-            service.as_str(),
-            "/org/xfce/Terminal",
-            "org.xfce.Terminal5",
-        ) else {
-            continue;
-        };
-        let Ok(records) = proxy
-            .call::<_, _, Vec<HashMap<String, zbus::zvariant::OwnedValue>>>("ListTerminals", &())
-        else {
-            continue;
-        };
-        let owner_pid = dbus_proxy
-            .call::<_, _, u32>("GetConnectionUnixProcessID", &(service.as_str(),))
-            .ok();
-        let active_records = records
-            .iter()
-            .filter(|record| dbus_bool(record, "active").unwrap_or(false))
-            .collect::<Vec<_>>();
-        let process_identifies_tab =
-            owner_pid == u32::try_from(window.pid).ok() && active_records.len() == 1;
-
-        for record in active_records {
-            let title_matches = dbus_string(record, "window_title")
-                .is_some_and(|title| normalized_terminal_title(&title) == wanted);
-            if (process_identifies_tab || title_matches)
-                && let Some(tab_uuid) = dbus_string(record, "tab_uuid")
-            {
-                matches.push((service.clone(), tab_uuid));
-            }
-        }
-    }
-
-    matches.sort();
-    matches.dedup();
-    let [(service, tab_uuid)] = matches.as_slice() else {
-        if matches.is_empty() {
-            return Err("No active terminal tab matched this window".to_string());
-        }
-        return Err("Multiple terminal tabs matched this window".into());
-    };
-    let proxy = zbus::blocking::Proxy::new(
-        &connection,
-        service.as_str(),
-        "/org/xfce/Terminal",
-        "org.xfce.Terminal5",
-    )
-    .map_err(|err| err.to_string())?;
-    let result = proxy
-        .call::<_, _, ()>("SendEnter", &(tab_uuid.as_str(),))
-        .map_err(|err| err.to_string());
-    applicationlauncher::observe! { crate::observability::record_boundary(
-        crate::replay::BoundaryKind::TerminalAction,
-        "send-enter-dbus",
-        &serde_json::json!({
-            "window_id": window.id,
-            "service": service,
-            "succeeded": result.is_ok(),
-            "error": result.as_ref().err(),
-        })
-        .to_string(),
-    ); }
-    result
-}
 
 #[derive(Clone)]
 struct WindowFeed(Runtime);

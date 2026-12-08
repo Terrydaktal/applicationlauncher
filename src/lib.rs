@@ -13,6 +13,7 @@ pub mod operation;
 pub mod process;
 #[cfg(feature = "observability")]
 pub mod replay;
+pub mod terminal_dbus;
 pub mod tracker;
 
 pub const BUILD_ID: &str = env!("APPLICATIONLAUNCHER_BUILD_ID");
