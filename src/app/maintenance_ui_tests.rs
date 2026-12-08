@@ -6,29 +6,20 @@ use crate::models::{IdleCodexActionState, LauncherSettings, SettingsWindowState}
 
 #[test]
 fn application_context_menus_offer_progs_for_both_panel_layouts_and_modes() {
-    let view = include_str!("view.rs");
-    let application_menus: Vec<_> = view
-        .split("if ui.button(\"Show info\").clicked() {")
-        .skip(1)
-        .filter(|menu| menu.trim_start().starts_with("self.open_app_info_popup("))
-        .collect();
-    assert_eq!(application_menus.len(), 4);
-    assert_eq!(view.matches("ui.button(\"Show in Progs\")").count(), 4);
-    for menu in application_menus {
-        let following_actions = menu.split_once("ui.close();").unwrap().1;
-        assert!(following_actions.contains("ui.button(\"Show in Progs\")"));
-        assert!(following_actions.contains("show_app_in_progs(app);"));
-    }
+    let renderers = include_str!("view/app_items.rs");
+    let panel = include_str!("view/panel.rs");
+    assert_eq!(renderers.matches("ui.button(\"Show in Progs\")").count(), 1);
+    assert!(renderers.contains("show_app_in_progs(app);"));
+    assert_eq!(renderers.matches("self.app_item_response(").count(), 2);
+    assert_eq!(panel.matches("self.app_row(").count(), 2);
+    assert_eq!(panel.matches("self.app_tile(").count(), 2);
 }
 
 #[test]
 fn window_context_menu_orders_info_open_new_update_clone_and_labels_close_as_close_window() {
-    let view = include_str!("view.rs");
+    let view = include_str!("view/window_row.rs");
     let menu = view
         .split_once("overlay_response.clone().context_menu(|ui| {")
-        .unwrap()
-        .1
-        .split_once("LauncherMode::Windows => {")
         .unwrap()
         .1
         .split_once("// Volume Control")
@@ -59,7 +50,12 @@ fn window_context_menu_orders_info_open_new_update_clone_and_labels_close_as_clo
 
 #[test]
 fn maintenance_actions_are_absent_from_menu_settings_and_popup_wiring() {
-    let view = include_str!("view.rs");
+    let view = concat!(
+        include_str!("view.rs"),
+        include_str!("view/panel.rs"),
+        include_str!("view/window_row.rs"),
+        include_str!("view/app_items.rs")
+    );
     for removed in [
         "Update application...",
         "open_application_update(",

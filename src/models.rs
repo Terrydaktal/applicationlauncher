@@ -196,7 +196,7 @@ pub enum ActivePane {
     Apps,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FilteredSearchResults {
     pub apps: Arc<Vec<(AppInfo, bool)>>,
     pub windows: Arc<Vec<WindowInfo>>,
