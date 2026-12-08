@@ -69,7 +69,10 @@ def session(binary):
 
     def launch(argv):
         log = open(root / f"terminal-{len(owned)}.log", "wb")
-        child = subprocess.Popen([str(binary), "--disable-server", "--working-directory", str(root), "--command", shlex.join(argv)], stdout=log, stderr=log)
+        # Wayland terminals choose their cell-grid size at launch. Test the
+        # exact compositor geometry they actually acquire, not a kdotool resize.
+        cells = [f"--geometry={76 + 4 * (len(owned) % 5)}x{20 + 3 * (len(owned) % 4)}"] if "--wayland" in sys.argv else []
+        child = subprocess.Popen([str(binary), "--disable-server", *cells, "--working-directory", str(root), "--command", shlex.join(argv)], stdout=log, stderr=log)
         log.close()
         owned.append(child)
         return child
@@ -91,11 +94,11 @@ def session(binary):
         return command("xdotool", "getwindowgeometry", "--shell", identifier)
 
     def position(identifier, x, y, width, height):
-        tool = "kdotool" if "--wayland" in sys.argv else "xdotool"
-        command(tool, "windowmove", identifier, str(x), str(y), "windowsize", identifier, str(width), str(height))
         if "--wayland" in sys.argv:
-            expected = dict(x=x, y=y, width=width, height=height)
-            wait_for(lambda: geometry(identifier) == expected)
+            command("kdotool", "windowmove", identifier, str(x), str(y))
+            wait_for(lambda: (value := geometry(identifier))["x"] == x and value["y"] == y)
+        else:
+            command("xdotool", "windowmove", identifier, str(x), str(y), "windowsize", identifier, str(width), str(height))
 
     def payload(child, selected):
         return dict(window_id="fixture-window", windows=[dict(id="fixture-window", pid=child.pid,
@@ -187,6 +190,8 @@ def session(binary):
         position(first_window, 115, 230, 730, 480)
         position(second_window, 370, 120, 880, 610)
         expected_geometry = [geometry(first_window), geometry(second_window)]
+        if "--wayland" in sys.argv:
+            assert expected_geometry[0]["width"] != expected_geometry[1]["width"], expected_geometry
         def pane_preview():
             value = worker.inspect(program_payload(first, record(first), "codex"), system)
             return value if "program" in value["plans"] else None
