@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -281,24 +282,24 @@ class SharedAdapters(unittest.TestCase):
                 window.WindowUpdate({}, object(), "/not-used").capture_tabs(dict(records=[record]))
         self.assertEqual(guard.call_args.args[:2], (root, active))
 
-    def test_window_planning_preserves_raw_monitor_titles_and_legacy_directory_fallbacks(self):
+    def test_window_planning_delegates_monitor_titles_to_the_shared_startup_helper(self):
         for name in ("htop", "nvtop"):
-            for cwd, expected in ((str(Path.home()), "~"), (str(Path.home() / "tasks/monitor"), "~/tasks/monitor"), ("/tmp/monitor", "/tmp/monitor")):
-                for title in (None, "raw ~/100%/literal-%D 'quoted'"):
-                    with self.subTest(name=name, cwd=cwd, title=title), ExitStack() as patches:
-                        active = dict(pid=60, executable=f"/fixture/{name}", arguments=[name], cwd=cwd)
-                        program = dict(kind=name, process=active, argv=["/fixture/pinned"], cwd=cwd)
-                        record = dict(child_pid=60, foreground_pgid=60, active=True)
-                        if title is not None: record["terminal_title"] = title
-                        patches.enter_context(patch.object(worker, "foreground", return_value=(active, active)))
-                        patches.enter_context(patch.object(worker, "program_plan", return_value=program))
-                        patches.enter_context(patch.object(worker, "require_dedicated_tree"))
-                        patches.enter_context(patch.object(worker, "terminal_environment", return_value={}))
-                        patches.enter_context(patch.object(window.WindowUpdate, "pin", return_value="/fixture/pinned"))
-                        patches.enter_context(patch.object(window.WindowUpdate, "latest_image", return_value=({}, "/fixture/pinned")))
-                        job = window.WindowUpdate({}, object(), "/not-used")
-                        tab = job.capture_tabs(dict(records=[record]))[0]
-                        self.assertEqual(tab["title"], title if title is not None else f"{name} {expected}")
+            with self.subTest(name=name), ExitStack() as patches:
+                active = dict(pid=60, executable=f"/fixture/{name}", arguments=[name], cwd="/tmp/monitor")
+                program = dict(kind=name, process=active, argv=["/fixture/pinned"], cwd=active["cwd"])
+                record = dict(child_pid=60, foreground_pgid=60, active=True, terminal_title="Old title")
+                patches.enter_context(patch.object(worker, "foreground", return_value=(active, active)))
+                patches.enter_context(patch.object(worker, "program_plan", return_value=program))
+                patches.enter_context(patch.object(worker, "require_dedicated_tree"))
+                patches.enter_context(patch.object(worker, "terminal_environment", return_value={}))
+                patches.enter_context(patch.object(window.WindowUpdate, "pin", return_value="/fixture/pinned"))
+                patches.enter_context(patch.object(window.WindowUpdate, "latest_image", return_value=(
+                    dict(source="/fixture/fish"), "/fixture/pinned-fish")))
+                tab = window.WindowUpdate({}, object(), "/not-used").capture_tabs(dict(records=[record]))[0]
+                args = shlex.split(tab["argv"][-1])
+                self.assertNotIn("title", tab)
+                self.assertEqual(args[3:7], [worker.START_PROGRAM, "", name, ""])
+                self.assertEqual(args[7:], ["/fixture/pinned", name])
 
     def test_terminal_environment_preserves_only_allowlisted_values_and_absence(self):
         with patch.object(worker, "read_limited", return_value=b"NO_COLOR=\0COLORTERM=truecolor\0LANG=C.UTF-8\0SECRET_TOKEN=never-save-this\0"):

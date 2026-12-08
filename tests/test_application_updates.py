@@ -277,7 +277,7 @@ class PiSessions(unittest.TestCase):
         self.assertEqual(plan["helpers"], [self.helper])
         self.assertEqual(plan["argv"], [str(self.script), "--reuse-existing", "--no-install", "--thinking", "xhigh", "--session", str(self.session)])
         self.assertNotIn("last", plan["argv"])
-        self.assertIn(str(self.session), worker.pane_command(plan)[2])
+        self.assertIn(str(self.session), worker.pane_command(plan)[-1])
 
     def test_pi_activity_pid_start_duplicates_and_session_hash_are_not_guessed(self):
         for key, value in [("pid", 999), ("process_start_ticks", "43"), ("chat_id", "0" * 64), ("port", 999)]:

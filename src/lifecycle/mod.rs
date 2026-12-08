@@ -12,14 +12,20 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 pub(crate) mod application_update;
+pub(crate) mod recipe;
 #[cfg(feature = "update-timings")]
 pub mod timing;
 
 pub const PATH: &str = "/Lifecycle";
 pub const INTERFACE: &str = "com.terrydaktal.ApplicationLauncher.Lifecycle1";
 const LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const START_PROGRAM: &str = include_str!("start_program.py");
 pub(crate) const WORKER: &str = concat!(
-    "_EMBEDDED_AGENT_SESSIONS = r'''",
+    "_EMBEDDED_AGENT_RECIPES = r'''",
+    include_str!("agent_recipes.json"),
+    "'''\n_EMBEDDED_START_PROGRAM = r'''",
+    include_str!("start_program.py"),
+    "'''\n_EMBEDDED_AGENT_SESSIONS = r'''",
     include_str!("agent_sessions.py"),
     "'''\n_EMBEDDED_PROGRAM_RESTART = r'''",
     include_str!("program_restart.py"),

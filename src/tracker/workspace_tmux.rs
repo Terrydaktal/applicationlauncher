@@ -375,7 +375,10 @@ pub(super) fn restore_inner(
         shared,
         None,
         has_viewer,
-        super::restore::workspace_pane_arguments,
+        |pane| {
+            let (kind, argv, title, _) = super::restore::workspace_pane_arguments(pane);
+            (kind, argv, title)
+        },
     )
 }
 

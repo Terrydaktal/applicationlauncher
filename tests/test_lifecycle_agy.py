@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from test_application_updates import worker
+from test_lifecycle_windows import window
 
 
 class AgyUpdates(unittest.TestCase):
@@ -142,7 +144,13 @@ class AgyUpdates(unittest.TestCase):
         self.assertEqual(values["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/fixture/bus")
         self.assertIsNone(values["SSH_CONNECTION"])
         self.assertNotIn("GEMINI_API_KEY", values)
-        self.assertNotIn("fixture-secret", worker.pane_command(launch)[-1])
+        descriptors = []
+        self.addCleanup(lambda: [os.close(descriptor) for descriptor in descriptors])
+        with patch.object(worker, "agy_login_environment", return_value=values):
+            prepared, command = worker.prepare_program_launch(saved_plan, descriptors)
+        self.assertEqual(prepared, launch)
+        self.assertNotIn("fixture-secret", command["argv"][-1])
+        self.assertNotIn(values["DBUS_SESSION_BUS_ADDRESS"], command["argv"][-1])
 
     @unittest.skipUnless(shutil.which("fish"), "Fish is required for the child environment test")
     def test_fish_child_drops_stale_ssh_context_without_changing_its_parent(self):
@@ -155,8 +163,11 @@ class AgyUpdates(unittest.TestCase):
                 context = dict.fromkeys(worker.AGY_LOGIN_ENVIRONMENT)
                 context.update(HOME=self.saved["cwd"], SSH_CONNECTION=original_ssh,
                                DBUS_SESSION_BUS_ADDRESS="unix:path=/fixture bus/with\\quotes'")
+                descriptors = []
+                reference = worker.login_context_file(context, descriptors)
+                self.addCleanup(os.close, descriptors[0])
                 command = worker.fish_command("/usr/bin/python3", ["python3", str(probe)], shutil.which("fish"),
-                                              environment=context)
+                                              environment_file=reference)
                 command.insert(1, "--no-config")
                 command[-1] += "; echo parent:$SSH_CONNECTION; exit"
                 result = subprocess.run(command, env=inherited, stdin=subprocess.DEVNULL,

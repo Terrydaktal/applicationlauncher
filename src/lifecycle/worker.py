@@ -4,7 +4,6 @@ Inspection never sends input or signals. Execution requires a daemon-owned,
 confirmed plan, revalidates it, and writes recovery metadata before disruption.
 """
 
-import base64
 import hashlib
 from contextlib import contextmanager
 import fcntl
@@ -36,13 +35,34 @@ AGY_LOGIN_ENVIRONMENT = (
 )
 RESTART_METHODS = ("PrepareTabRestart", "CommitTabRestart", "CancelTabRestart", "GetTabRestartStatus")
 CODEX_SESSION_ERROR = "The exact Codex session is unavailable or ambiguous; resume --last is not used"
-PI_LAUNCHER = "pi-remote-qwen-radiance"
+AGENT_RECIPES = json.loads(globals().get("_EMBEDDED_AGENT_RECIPES")
+                          or Path(__file__).with_name("agent_recipes.json").read_text())
+START_PROGRAM = globals().get("_EMBEDDED_START_PROGRAM") or Path(__file__).with_name("start_program.py").read_text()
+_startup = {"__name__": "start_program"}
+exec(START_PROGRAM, _startup)
+title_hint = _startup["title_hint"]
+fish_argv = _startup["fish_argv"]
+PI_LAUNCHER = AGENT_RECIPES["pi"]["program"]
 PI_STATE_ROOT = ".local/state/qwen-r9700/pi-remote/radiance-public-clean-candidate"
 PI_SESSION_ERROR = "The exact Pi session is unavailable or ambiguous; --session last is not used"
 
 
 class Refused(Exception):
     pass
+
+
+def agent_resume_argv(kind, session, options, *, executable=None):
+    """Expand a launcher recipe after the caller verifies its session and options."""
+    recipe = AGENT_RECIPES[kind]
+    argv = [executable if executable is not None else recipe["program"]]
+    for arg in recipe["arguments"]:
+        if arg == "{session}":
+            argv.append(session)
+        elif arg == "{options}":
+            argv.extend(options)
+        else:
+            argv.append(arg)
+    return argv
 
 
 def failure_details(error):
@@ -233,9 +253,17 @@ def program_plan(saved, executable=None):
             return pi_plan(saved)
         except (OSError, ValueError, KeyError) as error:
             raise Refused(PI_SESSION_ERROR + f"; required launcher/activity metadata is invalid or inaccessible ({type(error).__name__})") from error
+    if name == "agy":
+        plan = agy_plan(saved)
+        if executable is not None:
+            if file_identity(executable) != plan["installed"]:
+                raise Refused("The selected agy executable no longer matches the installed build")
+            plan["argv"][0] = executable
+        return plan
     executable = latest_binary(name) if executable is None else executable
     if name == "codex":
-        arguments = [executable, "resume", session_id(saved), *codex_options(saved["arguments"])]
+        arguments = agent_resume_argv("codex", session_id(saved), codex_options(saved["arguments"]),
+                                      executable=executable)
     elif name in SHELLS:
         if children(saved["pid"]):
             raise Refused("This shell still has child/background jobs; it cannot be restarted alone")
@@ -336,6 +364,8 @@ def selected_program_plan(active, requested):
         if not os.path.isdir(active["cwd"]):
             raise Refused("The program working directory is unavailable")
         return agy_plan(active)
+    if kind(active) == "agy":
+        raise Refused("No verified restart recipe for agy")
     return program_plan(active)
 
 
@@ -494,8 +524,8 @@ def execute_locked(plan, system, directory):
     try:
         if plan["kind"] == "terminal_program":
             binding, program = plan["binding"], plan["program"]
-            program = with_launch_context(program)
-            token = system.prepare(binding, pane_command(program), program["cwd"])
+            program, command = prepare_program_launch(program, descriptors)
+            token = system.prepare(binding, command["argv"], program["cwd"])
             leases.append((binding, token))
             stop_program(program)
             system.tab(binding, token, "CommitTabRestart")

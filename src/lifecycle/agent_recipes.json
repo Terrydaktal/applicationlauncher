@@ -1,0 +1,14 @@
+{
+  "codex": {
+    "program": "codex",
+    "arguments": ["resume", "{session}", "{options}"]
+  },
+  "agy": {
+    "program": "agy",
+    "arguments": ["--conversation", "{session}"]
+  },
+  "pi": {
+    "program": "pi-remote-qwen-radiance",
+    "arguments": ["{options}", "--session", "{session}"]
+  }
+}

@@ -9,6 +9,11 @@
       "tests": ["test_both_routes_and_native_fallback_never_copy_or_hash", "test_large_deleted_image_is_pinned_without_reading_or_copying", "test_same_installed_inode_is_refused_without_reading_the_executable", "test_scope_identity_compares_structure_without_hashing", "test_restart_records_metadata_without_copy_or_hash_stages"]
     },
     {
+      "id": "TERMUPDATE-SHARED-RECIPE",
+      "contract": "Live update and saved restore use the same exact agent argument recipes; they keep their own evidence and interruption policies. The shared Codex activity check blocks busy or unverified window updates and warns before an explicitly confirmed program or server update instead.",
+      "tests": ["embedded_worker_and_saved_restore_expand_the_same_agent_recipes", "test_confirmed_scope_warns_about_busy_and_unverified_codex_without_refusing", "test_activity_is_rechecked_after_preview_and_immediately_before_interruption"]
+    },
+    {
       "id": "TERMUPDATE-RETURN-SHELL",
       "contract": "After a non-tmux application exits, captured dedicated return shells remain alive until the replacement is verified and the original terminal is closed. Their identities and child topology are checked again before handover; new jobs refuse closure rather than being interrupted. Native interrupted recovery keeps the original tab open even if its child exits after failure.",
       "tests": ["test_codex_return_shell_is_not_signalled_before_replacement_verification", "test_return_shell_starting_a_job_or_changing_image_blocks_handover", "test_return_shell_ignores_exited_children_waiting_to_be_reaped", "test_return_shell_permission_failure_is_not_treated_as_process_exit", "test_confirmation_names_the_exact_codex_conversation_not_fish_options", "terminal-update-wayland-codex-in-fish", "terminal-update-wayland-late-application-exit"]

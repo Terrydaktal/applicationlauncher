@@ -1140,17 +1140,14 @@ fn launch(restore: &RestoreSpec) -> Result<(bool, Option<String>), String> {
 
 fn launch_plan(restore: &RestoreSpec) -> Result<LaunchPlan, LaunchUnavailable> {
     if !restore.terminal_tabs.is_empty() {
+        let (arguments, missed_agents) =
+            terminal_tab_arguments(&restore.terminal_tabs).map_err(invalid_agent)?;
         return Ok(LaunchPlan {
             program: required_executable("xfce4-terminal")?,
-            arguments: terminal_tab_arguments(&restore.terminal_tabs).map_err(|detail| {
-                LaunchUnavailable {
-                    code: LaunchUnavailableCode::UnsupportedTerminalKind,
-                    detail,
-                }
-            })?,
+            arguments,
             description: "saved multi-tab terminal".into(),
             recreates_tmux: false,
-            partial_note: None,
+            partial_note: (missed_agents > 0).then(|| format!("Opened {missed_agents} tab(s) as shells because their exact saved conversations were unavailable")),
             tmux_socket: None,
         });
     }
@@ -1352,34 +1349,29 @@ fn terminal_launch_plan(
     required_executable("fish")?;
     let (cwd, missing_directory, adjustment) =
         restore_directory(restore.cwd.as_deref(), restore.agent.as_ref());
-    let exact = if missing_directory {
+    let argv = if missing_directory {
         None
-    } else if let Some(job) = &restore.job {
-        Some(job.argv(&cwd).map_err(invalid_agent)?)
     } else {
-        agent_arguments(kind, restore.agent.as_ref(), &cwd, &restore.safe_arguments)?
+        saved_application(
+            kind,
+            &cwd,
+            restore.agent.as_ref(),
+            restore.job.as_ref(),
+            &restore.safe_arguments,
+        )?
     };
-    let shell_only =
-        missing_directory || (exact.is_none() && shell_fallback(kind, restore.agent.as_ref()));
+    let shell_only = argv.is_none() && kind != "shell";
     let mut arguments = vec![OsString::from("--working-directory"), cwd.into_os_string()];
-    if let Some(argv) = exact {
-        required_executable("bash")?;
-        arguments
-            .extend(["--execute", "fish", "-lc", AGENT_RETURN_TO_FISH, "--"].map(OsString::from));
-        arguments.extend(argv.into_iter().map(OsString::from));
-    } else if shell_only {
-        arguments.extend(terminal_restore_arguments(None));
+    arguments.push("--execute".into());
+    if let Some(argv) = argv {
+        required_executable(&argv[0])?;
+        arguments.extend(
+            saved_program_command(kind, &argv)
+                .into_iter()
+                .map(OsString::from),
+        );
     } else {
-        let command = terminal_shell_command(kind, &restore.safe_arguments)?;
-        if let Some((executable, _)) = &command {
-            required_executable(executable)?;
-            required_executable("bash")?;
-        }
-        arguments.extend(terminal_restore_arguments(
-            command
-                .as_ref()
-                .map(|(_, shell_command)| shell_command.as_str()),
-        ));
+        arguments.extend(["fish", "-l"].map(OsString::from));
     }
     Ok(LaunchPlan {
         program,
@@ -1393,12 +1385,28 @@ fn terminal_launch_plan(
     })
 }
 
-pub(super) const AGENT_RETURN_TO_FISH: &str = "exec bash -m -c '\"$@\"; exec fish -l' -- $argv";
+pub(super) fn saved_program_command(kind: &str, argv: &[String]) -> Vec<String> {
+    const SOURCE: &str = crate::lifecycle::START_PROGRAM;
+    [
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        SOURCE,
+        "--fish",
+        SOURCE,
+        "fish",
+        kind,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(argv.iter().cloned())
+    .collect()
+}
 
-pub(super) fn shell_fallback(kind: &str, agent: Option<&super::SavedAgent>) -> bool {
+fn shell_fallback(kind: &str, agent: Option<&super::SavedAgent>) -> bool {
     kind == "unsupported"
         || matches!(agent, Some(super::SavedAgent::Unavailable))
-        || (kind == "pi" && agent.is_none())
+        || (matches!(kind, "codex" | "agy" | "pi") && agent.is_none())
 }
 
 fn restore_directory(
@@ -1428,50 +1436,70 @@ fn restore_directory(
 
 pub(super) fn workspace_pane_arguments(
     pane: &super::TmuxPaneRestore,
-) -> (String, Vec<String>, Option<String>) {
+) -> (String, Vec<String>, Option<String>, bool) {
     let (cwd, missing, adjustment) = restore_directory(Some(&pane.cwd), pane.agent.as_ref());
     let directory = cwd.to_string_lossy().into_owned();
     let shell = || vec!["fish".into(), "-l".into()];
     if missing {
-        return (directory, shell(), adjustment);
+        return (directory, shell(), adjustment, false);
     }
-    let exact = if let Some(job) = &pane.job {
-        job.argv(&cwd).map(Some)
-    } else {
-        agent_arguments(&pane.kind, pane.agent.as_ref(), &cwd, &pane.safe_arguments)
-            .map_err(|err| err.detail)
-    };
-    match exact {
+    match saved_pane_application(pane, &cwd) {
         Ok(Some(command)) => {
-            let mut argv = ["fish", "-lc", AGENT_RETURN_TO_FISH, "--"]
-                .map(String::from)
-                .to_vec();
-            argv.extend(command);
-            (directory, argv, adjustment)
+            let argv = saved_program_command(&pane.kind, &command);
+            let needs_palette =
+                pane.job.is_none() && matches!(pane.kind.as_str(), "codex" | "agy" | "pi");
+            (directory, argv, adjustment, needs_palette)
         }
-        Ok(None) if matches!(pane.kind.as_str(), "htop" | "nvtop") => {
-            match required_executable(&pane.kind) {
-                Ok(executable) => (
-                    directory,
-                    vec![
-                        "fish".into(),
-                        "-lc".into(),
-                        AGENT_RETURN_TO_FISH.into(),
-                        "--".into(),
-                        executable.to_string_lossy().into_owned(),
-                    ],
-                    adjustment,
-                ),
-                Err(error) => (directory, shell(), Some(error.detail)),
-            }
-        }
-        Ok(None) if pane.kind == "shell" => (directory, shell(), adjustment),
+        Ok(None) if pane.kind == "shell" => (directory, shell(), adjustment, false),
         Ok(None) => (
             directory,
             shell(),
             Some("No verified replay recipe; opened a shell".into()),
+            false,
         ),
-        Err(error) => (directory, shell(), Some(format!("{error}; opened a shell"))),
+        Err(error) => (
+            directory,
+            shell(),
+            Some(format!("{error}; opened a shell")),
+            false,
+        ),
+    }
+}
+
+fn saved_pane_application(
+    pane: &super::TmuxPaneRestore,
+    cwd: &Path,
+) -> Result<Option<Vec<String>>, LaunchUnavailable> {
+    saved_application(
+        &pane.kind,
+        cwd,
+        pane.agent.as_ref(),
+        pane.job.as_ref(),
+        &pane.safe_arguments,
+    )
+}
+
+fn saved_application(
+    kind: &str,
+    cwd: &Path,
+    agent: Option<&super::SavedAgent>,
+    job: Option<&super::jobs::SavedTerminalJob>,
+    options: &[String],
+) -> Result<Option<Vec<String>>, LaunchUnavailable> {
+    if let Some(job) = job {
+        return job.argv(cwd).map(Some).map_err(invalid_agent);
+    }
+    if let Some(argv) = agent_arguments(kind, agent, cwd, options)? {
+        return Ok(Some(argv));
+    }
+    match kind {
+        "htop" | "nvtop" => Ok(Some(vec![
+            required_executable(kind)?.to_string_lossy().into_owned(),
+        ])),
+        "shell" | "unsupported" | "agy" | "codex" | "pi" => Ok(None),
+        _ => Err(invalid_agent(format!(
+            "Unsupported terminal program {kind:?}"
+        ))),
     }
 }
 
@@ -1496,18 +1524,16 @@ fn agent_arguments(
     if kind != expected || !valid_session_id(id) {
         return Err(invalid_agent("The saved conversation identity is invalid"));
     }
-    let mut argv = match agent {
-        SavedAgent::Codex { .. } => {
-            let mut argv = vec!["codex".into(), "resume".into(), id.into()];
-            argv.extend(
-                super::codex_resume_arguments(safe_arguments)
-                    .into_iter()
-                    .skip(3)
-                    .map(String::from),
-            );
-            argv
-        }
-        SavedAgent::Agy { .. } => vec!["agy".into(), "--conversation".into(), id.into()],
+    let (target, options) = match agent {
+        SavedAgent::Codex { .. } => (
+            id,
+            super::codex_resume_arguments(safe_arguments)
+                .into_iter()
+                .skip(3)
+                .map(String::from)
+                .collect(),
+        ),
+        SavedAgent::Agy { .. } => (id, Vec::new()),
         SavedAgent::Pi { file, options, .. } => {
             let file_path = Path::new(file);
             if !valid_pi_options(options) || !pi_session_file_matches(file_path, cwd, id) {
@@ -1515,13 +1541,12 @@ fn agent_arguments(
                     "The exact saved Pi session or launcher options could not be verified",
                 ));
             }
-            let mut argv = vec!["pi-remote-qwen-radiance".into()];
-            argv.extend(options.iter().cloned());
-            argv.extend(["--session".into(), file.clone()]);
-            argv
+            (file.as_str(), options.clone())
         }
         SavedAgent::Unavailable => unreachable!(),
     };
+    let mut argv = crate::lifecycle::recipe::agent_resume_argv(kind, target, &options)
+        .ok_or_else(|| invalid_agent("No launcher recipe for the saved conversation"))?;
     let executable = required_executable(&argv[0])?;
     argv[0] = executable
         .to_str()
@@ -1642,34 +1667,10 @@ fn tmux_terminal_launch_plan(restore: &RestoreSpec) -> Result<LaunchPlan, Launch
                 } else {
                     cwd.clone()
                 };
-                let mut exact = None;
-                if let Some(pane) = pane {
-                    exact = if let Some(job) = &pane.job {
-                        Some(job.argv(&pane_cwd).map_err(invalid_agent)?)
-                    } else {
-                        agent_arguments(
-                            &pane.kind,
-                            pane.agent.as_ref(),
-                            &pane_cwd,
-                            &pane.safe_arguments,
-                        )?
-                    };
-                    if exact.is_some() {
-                        required_executable("bash")?;
-                    } else if !shell_fallback(&pane.kind, pane.agent.as_ref()) {
-                        match pane.kind.as_str() {
-                            "codex" | "agy" | "htop" | "nvtop" => {
-                                required_executable(&pane.kind)?;
-                            }
-                            "shell" | "unsupported" => {}
-                            other => {
-                                return Err(missing(format!(
-                                    "Saved tmux pane program {other:?} is not safe to replay"
-                                )));
-                            }
-                        }
-                    }
-                }
+                let exact = pane
+                    .map(|pane| saved_pane_application(pane, &pane_cwd))
+                    .transpose()?
+                    .flatten();
                 (
                     super::tmux::recreate_arguments_with_agent(
                         session,
@@ -1780,20 +1781,6 @@ fn remote_command_arguments(kind: &str, saved_arguments: &[String]) -> Vec<&'sta
     }
 }
 
-fn terminal_restore_arguments(shell_command: Option<&str>) -> Vec<OsString> {
-    let mut arguments = vec![OsString::from("--execute"), OsString::from("fish")];
-    match shell_command {
-        Some(shell_command) => {
-            arguments.extend([
-                OsString::from("-lc"),
-                OsString::from(format!("exec bash -m -c '{shell_command}; exec fish'")),
-            ]);
-        }
-        None => arguments.push(OsString::from("-l")),
-    }
-    arguments
-}
-
 pub(super) fn valid_session_id(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(index, byte)| {
@@ -1811,11 +1798,12 @@ pub(super) fn quote_argument(argument: &str) -> String {
 
 pub(super) fn terminal_tab_arguments(
     tabs: &[super::TerminalTabRestore],
-) -> Result<Vec<OsString>, String> {
+) -> Result<(Vec<OsString>, usize), String> {
     if tabs.is_empty() || tabs.len() > 32 || tabs.iter().filter(|tab| tab.active).count() != 1 {
         return Err("A terminal must have 1-32 tabs and exactly one active tab".into());
     }
     let mut arguments = vec!["--disable-server".into(), "--window".into()];
+    let mut missed_agents = 0;
     for (index, tab) in tabs.iter().enumerate() {
         let cwd = expand_home(&tab.cwd);
         if !cwd.is_absolute() || !cwd.is_dir() {
@@ -1846,48 +1834,25 @@ pub(super) fn terminal_tab_arguments(
                     .extend(super::tmux::attach_arguments(session).ok_or("Invalid tmux identity")?);
                 command
             }
-            "codex" | "agy" | "htop" | "nvtop" => {
-                required_executable(&tab.kind).map_err(|err| err.to_string())?;
+            "codex" | "agy" | "pi" | "htop" | "nvtop" => {
                 required_executable("fish").map_err(|err| err.to_string())?;
-                required_executable("bash").map_err(|err| err.to_string())?;
-                let argv = if tab.kind == "codex" {
-                    let id = tab
-                        .codex_session_id
-                        .as_deref()
-                        .filter(|id| valid_session_id(id))
-                        .ok_or(
-                            "The exact Codex session could not be identified; refusing --last",
-                        )?;
-                    let mut argv = vec!["codex".to_string(), "resume".into(), id.into()];
-                    argv.extend(
-                        super::codex_resume_arguments(&tab.safe_arguments)
-                            .into_iter()
-                            .skip(3)
-                            .map(String::from),
-                    );
-                    argv
-                } else {
-                    terminal_shell_command(&tab.kind, &[])
+                let agent = (tab.kind == "codex")
+                    .then_some(tab.codex_session_id.as_deref())
+                    .flatten()
+                    .filter(|id| valid_session_id(id))
+                    .map(|id| super::SavedAgent::Codex {
+                        id: id.into(),
+                        recorded_cwd: None,
+                    });
+                if let Some(argv) =
+                    saved_application(&tab.kind, &cwd, agent.as_ref(), None, &tab.safe_arguments)
                         .map_err(|err| err.to_string())?
-                        .ok_or("Missing terminal command")?
-                        .1
-                        .split_whitespace()
-                        .map(String::from)
-                        .collect()
-                };
-                let command = argv
-                    .iter()
-                    .map(|argument| quote_argument(argument))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                vec![
-                    "fish".into(),
-                    "-lc".into(),
-                    format!(
-                        "exec bash -m -c {}",
-                        quote_argument(&format!("{command}; exec fish"))
-                    ),
-                ]
+                {
+                    saved_program_command(&tab.kind, &argv)
+                } else {
+                    missed_agents += 1;
+                    vec!["fish".into(), "-l".into()]
+                }
             }
             other => return Err(format!("Unsupported terminal program {other:?}")),
         };
@@ -1908,32 +1873,7 @@ pub(super) fn terminal_tab_arguments(
                 .into(),
         ]);
     }
-    Ok(arguments)
-}
-
-fn terminal_shell_command(
-    kind: &str,
-    saved_arguments: &[String],
-) -> Result<Option<(&'static str, String)>, LaunchUnavailable> {
-    let command = match kind {
-        "shell" => None,
-        "codex" => {
-            return Ok(Some((
-                "codex",
-                super::codex_resume_arguments(saved_arguments).join(" "),
-            )));
-        }
-        "agy" => Some(("agy", "agy -c")),
-        "htop" => Some(("htop", "htop")),
-        "nvtop" => Some(("nvtop", "nvtop")),
-        _ => {
-            return Err(LaunchUnavailable {
-                code: LaunchUnavailableCode::UnsupportedTerminalKind,
-                detail: format!("Unsupported terminal restore kind {kind}"),
-            });
-        }
-    };
-    Ok(command.map(|(executable, command)| (executable, command.to_string())))
+    Ok((arguments, missed_agents))
 }
 
 fn home_directory() -> PathBuf {
@@ -1952,6 +1892,8 @@ fn expand_home(path: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn verified_agent_requires_the_same_conversation_even_with_an_identical_title() {
         let window = TrackedWindow {
@@ -1982,8 +1924,7 @@ mod tests {
 
     #[test]
     fn pi_restore_only_accepts_a_matching_project_file_and_allowlisted_options() {
-        let directory =
-            std::env::temp_dir().join(format!("al-pi-restore-file-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("al-pi-restore-file-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let cwd = directory.as_path();
         let sessions = cwd.join(".pi/sessions");
@@ -2005,11 +1946,9 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    use super::*;
 
     #[test]
-    fn terminal_upgrade_replay_rejects_unknown_programs_missing_exact_ids_and_ambiguous_active_tabs()
-     {
+    fn terminal_upgrade_replay_rejects_unknown_programs_missing_exact_ids_and_ambiguous_active_tabs() {
         let tab = super::super::TerminalTabRestore {
             cwd: std::env::temp_dir().to_string_lossy().into_owned(),
             kind: "unsupported; touch /somewhere".into(),
@@ -2034,8 +1973,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_upgrade_multitab_arguments_force_a_new_server_and_preserve_tab_order_and_active_tab()
-     {
+    fn terminal_upgrade_multitab_arguments_force_a_new_server_and_preserve_tab_order_and_active_tab() {
         let cwd = std::env::temp_dir().to_string_lossy().into_owned();
         let tabs = vec![
             super::super::TerminalTabRestore {
@@ -2053,6 +1991,7 @@ mod tests {
         ];
         let arguments = terminal_tab_arguments(&tabs)
             .unwrap()
+            .0
             .into_iter()
             .map(|argument| argument.into_string().unwrap())
             .collect::<Vec<_>>();
@@ -2475,8 +2414,7 @@ mod tests {
             ..RestoreSpec::default()
         };
         assert_eq!(
-            resolve_desktop_file_in(&flatpak_restore, &[root.join("flatpak/exports/share")])
-                .unwrap(),
+            resolve_desktop_file_in(&flatpak_restore, &[root.join("flatpak/exports/share")]).unwrap(),
             flatpak.join("org.example.Flatpak.desktop")
         );
 
@@ -2485,12 +2423,16 @@ mod tests {
 
     #[test]
     fn terminal_restore_kinds_are_explicit_and_unknown_kinds_are_rejected() {
-        assert_eq!(terminal_shell_command("shell", &[]).unwrap(), None);
-        for kind in ["codex", "agy", "htop", "nvtop"] {
-            assert!(terminal_shell_command(kind, &[]).unwrap().is_some());
+        for kind in ["shell", "codex", "agy", "pi"] {
+            assert_eq!(
+                saved_application(kind, Path::new("/"), None, None, &[]).unwrap(),
+                None
+            );
         }
         assert_eq!(
-            terminal_shell_command("unknown", &[]).unwrap_err().code,
+            saved_application("unknown", Path::new("/"), None, None, &[])
+                .unwrap_err()
+                .code,
             LaunchUnavailableCode::UnsupportedTerminalKind
         );
     }
@@ -2560,9 +2502,7 @@ mod tests {
         let mut current = saved.clone();
         current.cwd = Some("/other-directory".into());
         current.tmux_session.as_mut().unwrap().session_name = "new name".into();
-        assert!(
-            window_match_score(&saved_window, &saved, &current_window, &current, false).is_some()
-        );
+        assert!(window_match_score(&saved_window, &saved, &current_window, &current, false).is_some());
     }
 
     #[test]
@@ -2575,26 +2515,17 @@ mod tests {
         session.server_pid = 900;
         session.session_id = "$0".into();
         session.created_at = 456;
-        assert!(
-            window_match_score(&saved_window, &saved, &current_window, &current, false).is_none()
-        );
-        assert!(
-            window_match_score(&saved_window, &saved, &current_window, &current, true).is_some()
-        );
+        assert!(window_match_score(&saved_window, &saved, &current_window, &current, false).is_none());
+        assert!(window_match_score(&saved_window, &saved, &current_window, &current, true).is_some());
         current.tmux_session.as_mut().unwrap().session_name = "other".into();
-        assert!(
-            window_match_score(&saved_window, &saved, &current_window, &current, true).is_none()
-        );
+        assert!(window_match_score(&saved_window, &saved, &current_window, &current, true).is_none());
         current.tmux_session = None;
-        assert!(
-            window_match_score(&saved_window, &saved, &current_window, &current, true).is_none()
-        );
+        assert!(window_match_score(&saved_window, &saved, &current_window, &current, true).is_none());
     }
 
     #[test]
     fn tmux_terminal_passes_saved_values_as_arguments_not_shell_source() {
-        let arguments =
-            tmux_terminal_arguments(vec!["-S".into(), "/tmp/a'; touch /tmp/bad; #".into()]);
+        let arguments = tmux_terminal_arguments(vec!["-S".into(), "/tmp/a'; touch /tmp/bad; #".into()]);
         assert_eq!(
             arguments[3],
             "set -e TMUX; set -e TMUX_PANE; status job-control full; command tmux $argv; exec fish -l"
@@ -2604,20 +2535,11 @@ mod tests {
     }
 
     #[test]
-    fn codex_restore_replays_only_the_saved_bypass_option() {
+    fn remote_codex_restore_replays_only_the_saved_bypass_option() {
         let saved = super::super::codex_restore_arguments(&[
             "codex".into(),
             "--dangerously-bypass-approvals-and-sandbox".into(),
         ]);
-        let (_, command) = terminal_shell_command("codex", &saved).unwrap().unwrap();
-        assert_eq!(
-            command,
-            "codex resume --last --dangerously-bypass-approvals-and-sandbox"
-        );
-        assert_eq!(terminal_restore_arguments(Some(&command)), [
-            "--execute", "fish", "-lc",
-            "exec bash -m -c 'codex resume --last --dangerously-bypass-approvals-and-sandbox; exec fish'",
-        ].map(OsString::from));
         assert_eq!(
             remote_command_arguments("codex", &saved),
             [
@@ -2633,25 +2555,32 @@ mod tests {
             vec!["--config=arbitrary".into()],
         ] {
             assert_eq!(
-                terminal_shell_command("codex", &arguments)
-                    .unwrap()
-                    .unwrap()
-                    .1,
-                "codex resume --last"
-            );
-            assert_eq!(
                 remote_command_arguments("codex", &arguments),
                 ["codex", "resume", "--last"]
             );
         }
         assert_eq!(
-            terminal_shell_command("htop", &saved).unwrap().unwrap().1,
-            "htop"
-        );
-        assert_eq!(
             remote_command_arguments("shell", &saved),
             Vec::<&str>::new()
         );
+    }
+
+    #[test]
+    fn legacy_multi_tab_restore_opens_a_shell_in_each_unverified_agent_tab() {
+        let tabs = ["agy", "codex", "pi"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| super::super::TerminalTabRestore {
+                kind: kind.into(),
+                cwd: "/".into(),
+                active: index == 0,
+                codex_session_id: Some("--last".into()),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let (argv, missing) = terminal_tab_arguments(&tabs).unwrap();
+        assert_eq!(missing, 3);
+        assert_eq!(argv.iter().filter(|arg| *arg == "'fish' '-l'").count(), 3);
     }
 
     #[test]
@@ -2708,21 +2637,29 @@ mod tests {
     }
 
     #[test]
-    fn terminal_restore_passes_each_process_argument_without_nested_shell_quoting() {
-        assert_eq!(
-            terminal_restore_arguments(Some("codex resume --last")),
-            [
-                "--execute",
-                "fish",
-                "-lc",
-                "exec bash -m -c 'codex resume --last; exec fish'"
-            ]
-            .map(OsString::from)
-        );
-        assert_eq!(
-            terminal_restore_arguments(None),
-            ["--execute", "fish", "-l"].map(OsString::from)
-        );
+    fn saved_named_programs_run_the_shared_startup_helper() {
+        let cwd = std::env::temp_dir().join(format!("launcher-startup-{}", std::process::id()));
+        std::fs::create_dir(&cwd).unwrap();
+        let argv = ["/usr/bin/printf", "%s", "$literal 'data' \\\\ path"].map(String::from);
+        for kind in ["agy", "htop", "nvtop"] {
+            let command = saved_program_command(kind, &argv);
+            let output = Command::new(&command[0])
+                .args(&command[1..])
+                .current_dir(&cwd)
+                .env("HOME", &cwd)
+                .env("XDG_CONFIG_HOME", cwd.join("config"))
+                .env("XDG_DATA_HOME", cwd.join("data"))
+                .env("XDG_CACHE_HOME", cwd.join("cache"))
+                .env("TERM", "dumb")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains(&format!("\x1b]2;{kind} ~\x07{}", argv[2]))
+            );
+        }
+        std::fs::remove_dir_all(cwd).unwrap();
     }
 
     #[test]

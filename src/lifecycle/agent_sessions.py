@@ -682,7 +682,7 @@ def pi_plan(saved, *, require_idle=True):
         raise Refused("Pi has active tool/background jobs; wait for it to become idle before restarting")
     entry = str((Path.home() / ".local/bin/pi").resolve(strict=True))
     result = dict(kind="pi", process=saved, launcher=launcher, helpers=helpers, cwd=saved["cwd"],
-                  argv=[executable, *pi_options(arguments[2:]), "--session", session["session_file"]],
+                  argv=agent_resume_argv("pi", session["session_file"], pi_options(arguments[2:]), executable=executable),
                   installed=file_identity(latest_binary("node")), launcher_image=file_identity(script) if script else launcher["image"],
                   installed_launcher=file_identity(executable), entry_point=entry, installed_entry=file_identity(entry),
                   **session, **python_details)
@@ -758,7 +758,8 @@ def agy_plan(saved):
         raise Refused("The exact agy conversation could not be verified; no conversation was guessed") from error
     executable = latest_binary("agy")
     return dict(kind="agy", process=saved, cwd=saved["cwd"],
-                argv=[executable, "--conversation", session["session_id"]], installed=file_identity(executable), **session)
+                argv=agent_resume_argv("agy", session["session_id"], [], executable=executable),
+                installed=file_identity(executable), **session)
 
 
 def agy_login_environment(saved):
@@ -786,3 +787,9 @@ def with_launch_context(program):
         # Read only at handoff. Keep this process metadata out of the recovery plan.
         return dict(program, agy_login_environment=agy_login_environment(program["process"]))
     return program
+
+
+def require_launch_context(program):
+    expected = program.get("agy_login_environment")
+    if expected is not None and agy_login_environment(program["process"]) != expected:
+        raise Refused("The agy login context changed; no interruption was attempted")

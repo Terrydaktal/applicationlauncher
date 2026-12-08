@@ -14,6 +14,17 @@ from test_lifecycle_windows import worker, window
 
 
 class InstalledImages(unittest.TestCase):
+    def test_named_program_titles_ignore_previous_captions_in_every_path(self):
+        title = worker._startup["startup_title"]
+        for kind in ("agy", "htop", "nvtop"):
+            for hint in (None, "", "Terminal", "outdated tab title", "unsafe\x07title"):
+                self.assertEqual(worker.title_hint(kind, hint), "")
+                self.assertEqual(title(kind, hint, "/home/fixture/watch stats", "/home/fixture"),
+                                 f"{kind} ~/watch stats")
+            self.assertEqual(title(kind, None, "/unsafe\x1b/path", "/home/fixture"), kind)
+        self.assertEqual(worker.title_hint("codex", "Existing conversation"), "Existing conversation")
+        self.assertEqual(worker.title_hint("codex", " - T\u0336erminal "), "")
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="window-installed-images-")
         self.addCleanup(directory.cleanup)
@@ -146,14 +157,22 @@ class TmuxWindowUpdates(unittest.TestCase):
                             argv = list(tab["argv"])
                             attach_index = argv.index("if-shell")
                             argv[attach_index:attach_index] = ["wait-for", "allow-attachment", ";"]
+                            environment["TMUX_TMPDIR"] = str(fixture.root)
                             replacement = subprocess.Popen(argv, executable=tab["executable"],
                                 cwd=tab["cwd"], env=environment, stdin=slave, stdout=slave, stderr=slave,
                                 preexec_fn=controlling_terminal)
                             self.assertEqual(worker.process(replacement.pid)["image"], installed)
+                            read_process = worker.process
+                            def without_replacement_arguments(pid):
+                                saved = read_process(pid)
+                                if pid == replacement.pid:
+                                    saved["arguments"] = ["tmux"]
+                                return saved
                             run_tmux = worker.run_tmux
                             saw_pending = False
                             def query(*args, **options):
                                 nonlocal saw_pending
+                                self.assertEqual(args[0]["socket"], server["socket"])
                                 result = run_tmux(*args, **options)
                                 if args[1] == "list-clients" and not saw_pending:
                                     self.assertNotIn(str(replacement.pid), [row.split("\t")[0] for row in result.splitlines()])
@@ -161,6 +180,7 @@ class TmuxWindowUpdates(unittest.TestCase):
                                     fixture.tmux("wait-for", "-S", "allow-attachment")
                                 return result
                             with patch.object(job, "remote", return_value=dict(records=[dict(child_pid=replacement.pid)])), \
+                                    patch.object(worker, "process", side_effect=without_replacement_arguments), \
                                     patch.object(worker, "run_tmux", side_effect=query):
                                 job.verify_replacement()
                             self.assertTrue(saw_pending)

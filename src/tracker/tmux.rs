@@ -545,7 +545,9 @@ fn parse_pane_process_stat(text: &str) -> Option<PaneProcessStat> {
     let (prefix, suffix) = text.rsplit_once(") ")?;
     let name = prefix.split_once('(')?.1.to_owned();
     let mut fields = suffix.split_whitespace();
-    fields.next()?;
+    if matches!(fields.next()?, "Z" | "X" | "x") {
+        return None;
+    }
     fields.next()?;
     Some(PaneProcessStat {
         name,
@@ -1001,29 +1003,9 @@ pub(super) fn recreate_arguments_with_agent(
         "-c".into(),
         cwd.to_str()?.into(),
     ];
-    if let Some(agent) = agent {
-        arguments
-            .extend(["fish", "-lc", super::restore::AGENT_RETURN_TO_FISH, "--"].map(String::from));
-        arguments.extend_from_slice(agent);
-        return Some(arguments);
-    }
-    if pane.is_some_and(|pane| super::restore::shell_fallback(&pane.kind, pane.agent.as_ref())) {
-        return Some(arguments);
-    }
-    let command = match pane.map(|pane| pane.kind.as_str()).unwrap_or("shell") {
-        "shell" | "unsupported" => None,
-        "codex" => Some(super::codex_resume_arguments(&pane?.safe_arguments).join(" ")),
-        "agy" => Some("agy -c".into()),
-        "htop" => Some("htop".into()),
-        "nvtop" => Some("nvtop".into()),
-        _ => return None,
-    };
-    if let Some(command) = command {
-        arguments.extend([
-            "fish".into(),
-            "-lc".into(),
-            format!("{command}; exec fish -l"),
-        ]);
+    let kind = pane.map(|pane| pane.kind.as_str()).unwrap_or("shell");
+    if let Some(argv) = agent {
+        arguments.extend(super::restore::saved_program_command(kind, argv));
     }
     Some(arguments)
 }
@@ -1177,6 +1159,12 @@ mod tests {
         assert!(in_pane_foreground_group(&codex, &pane));
         assert!(!in_pane_foreground_group(&background, &pane));
         assert!(!in_pane_foreground_group(&other_tty, &pane));
+        for state in ["Z", "X", "x"] {
+            assert!(
+                parse_pane_process_stat(&format!("500 (wl-copy) {state} 100 200 100 34840 200"))
+                    .is_none()
+            );
+        }
         assert!(parse_pane_process_stat("100 (fish) bad").is_none());
     }
 
@@ -1318,7 +1306,7 @@ mod tests {
         };
         let arguments = recreate_arguments(&session(), Some(&pane), Path::new(&pane.cwd)).unwrap();
         assert_eq!(
-            arguments,
+            arguments[..7],
             [
                 "-S",
                 "/tmp/tmux-test/default",
@@ -1327,11 +1315,9 @@ mod tests {
                 "qwen",
                 "-c",
                 "/project with spaces",
-                "fish",
-                "-lc",
-                "codex resume --last --dangerously-bypass-approvals-and-sandbox; exec fish -l",
             ]
         );
+        assert_eq!(arguments.len(), 7, "A legacy snapshot may not guess a conversation");
         let mut dangerous = session();
         dangerous.session_name = "qwen; kill-server".into();
         assert!(recreate_arguments(&dangerous, Some(&pane), Path::new(&pane.cwd)).is_none());
@@ -1364,7 +1350,10 @@ mod tests {
         ]);
         let restored =
             recreate_arguments_with_agent(&session(), Some(&pane), cwd, Some(&exact)).unwrap();
-        assert_eq!(&restored[restored.len() - exact.len()..], &exact);
+        assert_eq!(
+            &restored[7..],
+            super::super::restore::saved_program_command("pi", &exact)
+        );
         assert_eq!(restored[6], "/project with spaces");
         assert_eq!(
             recreate_arguments(&session(), Some(&pane), cwd)

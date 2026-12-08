@@ -207,6 +207,9 @@ the order of both default and matching windows without changing what matches.
 The application panel keeps its normal ranking.
 
 Window titles show available working-directory and foreground-program context.
+Restoring or updating agy, htop or nvtop sets the same startup title from the
+program and its working directory, without locking the title or replaying an
+old caption.
 A background tmux monitor maps the local attachment to the active pane, so the
 session name, working directory, task title and spinner can appear even when tmux
 does not update the native title. Strikethroughs and attention indicators retain
@@ -318,8 +321,8 @@ programs anyway after a shared five-second wait and records a warning.
 New snapshots capture exact Codex, agy and supported Pi identities for
 direct terminals and tmux panes. When a Codex directory is missing, restore
 can use the directory recorded by that exact conversation; otherwise it
-opens a shell and reports the missing directory. Older records without
-agent identities retain their legacy resume recipe. The bundled Tor Browser
+opens a shell and reports the missing directory. Older local records without
+an exact agent identity open a shell rather than guessing a conversation. The bundled Tor Browser
 desktop entry can relaunch a Tor window without bypassing its launcher.
 
 Recognised terminal jobs include `npm run dev`, `lsyncd` using an explicit

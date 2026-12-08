@@ -28,42 +28,60 @@ def exit_receipt(path):
     return shlex.join(command) + " $status"
 
 
-def fish_command(executable, arguments, shell, receipt=None, *, environment=None):
-    # A short exec shim preserves argv[0] independently of a pinned image path.
-    # Fish remains the interactive parent, including after an interrupt/failed exit.
-    command = ["/usr/bin/python3", "-I", "-c"]
-    if environment is None:
-        command += ["import os,sys;os.execv(sys.argv[1],sys.argv[2:])", executable, *arguments]
+def returns_to_fish(program):
+    return program["kind"] in {"codex", "agy", "htop", "nvtop", "pi"}
+
+
+def fish_command(executable, arguments, shell, receipt=None, *, environment_file=None, title="", kind=""):
+    return fish_argv(START_PROGRAM, shell, kind, executable, arguments,
+                     environment_file or "", title or "", exit_receipt(receipt) if receipt is not None else None)
+
+
+def program_launch_command(program, receipt=None, *, return_shell=None, preserve_argv0=False,
+                           environment_file=None, title=""):
+    arguments = program["argv"]
+    executable, *options = arguments
+    if returns_to_fish(program):
+        if return_shell is None:
+            shell = latest_binary("fish")
+            return_shell = dict(executable=shell, argv0=shell)
+        argv0 = executable if program["kind"] == "pi" else program["process"]["arguments"][0]
+        argv = fish_command(executable, [argv0, *options],
+                            return_shell["argv0"], receipt, environment_file=environment_file,
+                            title=title, kind=program["kind"])
+        executable = return_shell["executable"]
     else:
-        # An ASCII envelope avoids shell-specific quoting of paths and bus addresses.
-        encoded = base64.urlsafe_b64encode(json.dumps(environment).encode()).decode("ascii")
-        if len(encoded) > 16384:
-            raise Refused("The agy login context is too large for a safe handoff")
-        command += ["import base64,json,os,sys\n"
-                    "env = os.environ.copy()\n"
-                    "for key,value in json.loads(base64.urlsafe_b64decode(sys.argv[1])).items():\n"
-                    "    if value is None: env.pop(key,None)\n"
-                    "    else: env[key] = value\n"
-                    "os.execve(sys.argv[2],sys.argv[3:],env)", encoded, executable, *arguments]
-    startup = shlex.join(command)
-    if receipt is not None:
-        startup += "; " + exit_receipt(receipt)
-    return [shell, "--interactive", "--init-command", startup]
+        argv = [program["process"]["arguments"][0], *options] if preserve_argv0 else arguments
+    return dict(executable=executable, argv=argv)
+
+
+def login_context_file(environment, descriptors):
+    data = json.dumps(environment).encode("ascii")
+    if len(data) > 16384:
+        raise Refused("The agy login context is too large for a safe handoff")
+    # Commands can be retained or passed to tmux. Only pass a descriptor path,
+    # never encode the login settings in argv or serialize them into a plan.
+    descriptor = os.memfd_create("agy-login-context", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    descriptors.append(descriptor)
+    with os.fdopen(descriptor, "wb", closefd=False) as stream:
+        stream.write(data)
+    fcntl.fcntl(descriptor, fcntl.F_ADD_SEALS,
+        fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+    return f"/proc/{os.getpid()}/fd/{descriptor}"
+
+
+def prepare_program_launch(program, descriptors, *, prepared_command=None, **command_options):
+    launch = with_launch_context(program)
+    environment_file = None
+    if "agy_login_environment" in launch:
+        environment_file = login_context_file(launch["agy_login_environment"], descriptors)
+    elif prepared_command is not None:
+        return launch, prepared_command
+    return launch, program_launch_command(launch, environment_file=environment_file, **command_options)
 
 
 def pane_command(program, receipt=None):
-    arguments = program["argv"]
-    if program["kind"] in {"codex", "agy"}:
-        argv0 = program["process"]["arguments"][0]
-        return fish_command(arguments[0], [argv0, *arguments[1:]], latest_binary("fish"), receipt,
-                            environment=program.get("agy_login_environment"))
-    if program["kind"] == "pi":
-        shell = latest_binary("fish")
-        command = shlex.join(arguments)
-        if receipt is not None:
-            command += "; " + exit_receipt(receipt)
-        return [shell, "-lc", command + "; exec " + shlex.quote(shell)]
-    return arguments
+    return program_launch_command(program, receipt)["argv"]
 
 
 def check_program(program, root_pid):
@@ -95,8 +113,12 @@ def check_program(program, root_pid):
         raise Refused("Codex has not resumed the planned exact conversation")
 
 
+def startup_timeout(program):
+    return {"pi": 120, "agy": 30}.get(program["kind"], 12)
+
+
 def verify_program(program, root_pid):
-    deadline = time.monotonic() + {"pi": 120, "agy": 30}.get(program["kind"], 12)
+    deadline = time.monotonic() + startup_timeout(program)
     reason = "No running application was observed"
     while time.monotonic() < deadline:
         try:
@@ -111,14 +133,13 @@ def verify_program(program, root_pid):
 def stop_program(program):
     if program["kind"] == "agy":
         saved = program["process"]
-        planned = dict(program)
-        expected = planned.pop("agy_login_environment", None)
+        planned = {key: value for key, value in program.items() if key != "agy_login_environment"}
         descriptor = os.pidfd_open(saved["pid"])
         try:
-            if not same_process(saved) or signature(agy_plan(process(saved["pid"]))) != signature(planned):
+            if (not same_process(saved) or plan_identity(program_plan(
+                    process(saved["pid"]), executable=planned["argv"][0])) != plan_identity(planned)):
                 raise Refused("The agy process, conversation or installed build changed; no interruption was attempted")
-            if expected is not None and agy_login_environment(saved) != expected:
-                raise Refused("The agy login context changed; no interruption was attempted")
+            require_launch_context(program)
             signal.pidfd_send_signal(descriptor, signal.SIGTERM)
         finally:
             os.close(descriptor)
@@ -158,19 +179,26 @@ def stop_program(program):
     raise Refused("Pi or its launcher/tunnel did not exit gracefully; no force-kill was attempted")
 
 
+def respawn_program(server, pane, program, command, replace_live=True):
+    run_tmux(server, "respawn-pane", *(["-k"] if replace_live else []),
+             "-t", pane, "-c", program["cwd"], *command["argv"])
+    pid = int(run_tmux(server, "display-message", "-p", "-t", pane, "#{pane_pid}").strip())
+    verify_program(program, pid)
+
+
 def restart_pane(plan):
     server, pane, program = plan["server"], plan["pane_id"], plan["program"]
-    program = with_launch_context(program)
-    command = pane_command(program)
     previous_remain = run_tmux(server, "show-options", "-p", "-v", "-t", pane, "remain-on-exit").strip()
+    descriptors = []
     try:
+        program, command = prepare_program_launch(program, descriptors)
         run_tmux(server, "set-option", "-p", "-t", pane, "remain-on-exit", "on")
         stop_program(program)
         # The stopped process may have left a shell; only this pane is replaced.
-        run_tmux(server, "respawn-pane", "-k", "-t", pane, "-c", program["cwd"], *command)
-        pid = int(run_tmux(server, "display-message", "-p", "-t", pane, "#{pane_pid}").strip())
-        verify_program(program, pid)
+        respawn_program(server, pane, program, command)
     finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
         if previous_remain:
             run_tmux(server, "set-option", "-p", "-t", pane, "remain-on-exit", previous_remain)
         else:

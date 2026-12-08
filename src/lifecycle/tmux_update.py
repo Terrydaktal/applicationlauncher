@@ -66,7 +66,7 @@ def replacement_server(server):
     return dict(server, process=saved, socket_identity=[after.st_dev, after.st_ino])
 
 
-def tmux_client(saved, *, expected_server=None, attachment_timeout=0):
+def tmux_client_socket(saved):
     arguments = saved["arguments"][1:]
     label, explicit, index, explicit_label = "default", None, 0, False
     while index < len(arguments) and arguments[index].startswith("-"):
@@ -96,16 +96,25 @@ def tmux_client(saved, *, expected_server=None, attachment_timeout=0):
         explicit = environment["TMUX"].rsplit(",", 2)[0]
     if not label or "/" in label:
         raise Refused("Invalid tmux socket label")
-    socket = explicit or str(Path(environment.get("TMUX_TMPDIR", "/tmp")) / f"tmux-{os.getuid()}" / label)
+    return explicit or str(Path(environment.get("TMUX_TMPDIR", "/tmp")) / f"tmux-{os.getuid()}" / label)
+
+
+def tmux_client(saved, *, expected_server=None, attachment_timeout=0):
+    # A verified restart plan already identifies the listener. Confirm the
+    # attachment by PID on that listener rather than re-inferring it from argv.
+    socket = expected_server["socket"] if expected_server is not None else tmux_client_socket(saved)
     binary = latest_binary("tmux")
     deadline = time.monotonic() + attachment_timeout
     while True:
-        metadata = os.stat(socket)
+        try:
+            metadata = os.stat(socket)
+        except FileNotFoundError as error:
+            raise Refused(f"The {'recorded' if expected_server is not None else 'selected'} tmux listener is unavailable: {socket}") from error
         if not Path(socket).is_absolute() or metadata.st_uid != os.getuid() or not stat.S_ISSOCK(metadata.st_mode):
             raise Refused("A same-user tmux socket is required")
         socket_identity = [metadata.st_dev, metadata.st_ino]
-        if expected_server is not None and (socket != expected_server["socket"]
-                or socket_identity != expected_server["socket_identity"] or not same_process(expected_server["process"])):
+        if expected_server is not None and (socket_identity != expected_server["socket_identity"]
+                or not same_process(expected_server["process"])):
             raise Refused("The tmux client did not attach to the exact existing server/session")
         server = dict(socket=socket, binary=binary, process=saved, socket_identity=socket_identity)
         timeout = 5
@@ -125,6 +134,8 @@ def tmux_client(saved, *, expected_server=None, attachment_timeout=0):
     if len(matches) != 1 or len(matches[0]) != 4:
         raise Refused("The exact tmux client could not be identified")
     _, pid, session, name = matches[0]
+    if expected_server is not None and pid != str(expected_server["process"]["pid"]):
+        raise Refused("The tmux client did not attach to the exact existing server/session")
     server["process"] = process(int(pid))
     server["installed"] = file_identity(server["binary"])
     return server, session, name
