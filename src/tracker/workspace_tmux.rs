@@ -53,6 +53,15 @@ pub struct SavedTmuxPane {
 }
 
 fn command(socket: &Path, create: bool, args: &[&str]) -> Result<String, String> {
+    command_with_timeout(socket, create, args, COMMAND_TIMEOUT)
+}
+
+fn command_with_timeout(
+    socket: &Path,
+    create: bool,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
     let mut command =
         Command::new(crate::process::executable_path("tmux").ok_or("tmux is not installed")?);
     command.arg("-S").arg(socket);
@@ -65,8 +74,8 @@ fn command(socket: &Path, create: bool, args: &[&str]) -> Result<String, String>
         .env_remove("TMUX")
         .env_remove("TMUX_PANE")
         .stdin(Stdio::null());
-    let result = crate::process::output_with_timeout(command, COMMAND_TIMEOUT)
-        .map_err(|err| err.to_string())?;
+    let result =
+        crate::process::output_with_timeout(command, timeout).map_err(|err| err.to_string())?;
     if !result.status.success() {
         let detail: String = String::from_utf8_lossy(&result.stderr)
             .trim()
@@ -310,11 +319,43 @@ pub(super) struct RecreatedWorkspace {
     deferred: Vec<DeferredPane>,
 }
 
+impl RecreatedWorkspace {
+    pub fn has_deferred_programs(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+}
+
 #[derive(Debug)]
 struct DeferredPane {
     id: String,
     cwd: String,
     argv: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewerPalette {
+    Ready,
+    Unsupported,
+    Waiting,
+}
+
+fn viewer_palette(rows: &str, server_pid: i32, session_id: &str) -> ViewerPalette {
+    let prefix = format!("{server_pid}:{session_id}:0:");
+    let mut unsupported = false;
+    let mut waiting = false;
+    for value in rows.lines().filter_map(|line| line.strip_prefix(&prefix)) {
+        match value {
+            "1" => return ViewerPalette::Ready,
+            "0" => waiting = true,
+            "" => unsupported = true,
+            _ => {}
+        }
+    }
+    if unsupported && !waiting {
+        ViewerPalette::Unsupported
+    } else {
+        ViewerPalette::Waiting
+    }
 }
 
 /// All viewers have now been launched. Use one shared deadline, not a timeout per pane.
@@ -325,23 +366,31 @@ pub(super) fn start_viewed_programs(restores: &mut [RecreatedWorkspace], budget:
         for r in restores.iter_mut().filter(|r| !r.deferred.is_empty()) {
             let socket = Path::new(&r.identity.socket_path);
             let rows = viewers.entry(socket.to_owned()).or_insert_with(|| {
-                command(
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return String::new();
+                }
+                command_with_timeout(
                     socket,
                     false,
                     &[
                         "list-clients",
                         "-F",
-                        "#{pid}:#{session_id}:#{client_palette_ready}",
+                        "#{pid}:#{session_id}:#{client_control_mode}:#{client_palette_ready}",
                     ],
+                    remaining.min(COMMAND_TIMEOUT),
                 )
                 .unwrap_or_default()
             });
-            let ready = format!("{}:{}:1", r.identity.server_pid, r.identity.session_id);
-            if !rows.lines().any(|line| line == ready) {
-                if Instant::now() < deadline {
-                    continue;
+            match viewer_palette(rows, r.identity.server_pid, &r.identity.session_id) {
+                ViewerPalette::Ready => {}
+                ViewerPalette::Unsupported => {
+                    r.issues.push("Viewer attached, but this tmux server does not report palette readiness; starting panes without colour confirmation".into());
                 }
-                r.issues.push("Viewer did not confirm its foreground and background colours before timeout; starting panes anyway".into());
+                ViewerPalette::Waiting if Instant::now() < deadline => continue,
+                ViewerPalette::Waiting => {
+                    r.issues.push("Viewer did not confirm its foreground and background colours before timeout; starting panes anyway".into());
+                }
             }
             if tmux::session_status(&r.identity) != Ok(tmux::SessionStatus::Exact) {
                 r.issues.push("Restored tmux session changed while waiting for its viewer; did not start its deferred programs".into());
@@ -358,7 +407,9 @@ pub(super) fn start_viewed_programs(restores: &mut [RecreatedWorkspace], budget:
             }
         }
         if restores.iter().any(|r| !r.deferred.is_empty()) {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(
+                Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
     }
 }
@@ -375,10 +426,7 @@ pub(super) fn restore_inner(
         shared,
         None,
         has_viewer,
-        |pane| {
-            let (kind, argv, title, _) = super::restore::workspace_pane_arguments(pane);
-            (kind, argv, title)
-        },
+        super::restore::workspace_pane_arguments,
     )
 }
 
@@ -425,7 +473,7 @@ fn restore_with(
     shared: &mut SharedWindows,
     config: Option<&str>,
     has_viewer: bool,
-    pane_arguments: impl Fn(&TmuxPaneRestore) -> (String, Vec<String>, Option<String>),
+    pane_arguments: impl Fn(&TmuxPaneRestore) -> (String, Vec<String>, Option<String>, bool),
 ) -> Result<RecreatedWorkspace, String> {
     let socket = Path::new(&saved.identity.socket_path);
     let origin = origin_token(&saved.identity)?;
@@ -628,7 +676,7 @@ fn restore_with(
     };
     let mut deferred = Vec::new();
     for (window, pane, id) in starts {
-        let (cwd, argv, qualification) = pane_arguments(&pane.restore);
+        let (cwd, argv, qualification, needs_palette) = pane_arguments(&pane.restore);
         if let Some(note) = qualification {
             issues.push(format!("Window {window}, pane {}: {note}", pane.index));
         }
@@ -637,7 +685,7 @@ fn restore_with(
             issues.push(format!("Window {window}, pane {}: {error}", pane.index));
             continue;
         }
-        if has_viewer {
+        if has_viewer && needs_palette {
             match call(&["respawn-pane", "-k", "-t", &id, "/bin/true"]) {
                 Ok(_) => deferred.push(DeferredPane { id, cwd, argv }),
                 Err(error) => issues.push(format!("Window {window}, pane {}: {error}", pane.index)),
@@ -721,6 +769,19 @@ fn numeric_id(id: &str, prefix: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_readiness_uses_the_exact_session_and_ignores_control_clients() {
+        let palette = |rows| viewer_palette(rows, 123, "$1");
+        assert_eq!(palette(""), ViewerPalette::Waiting);
+        assert_eq!(palette("123:$1:0:"), ViewerPalette::Unsupported);
+        assert_eq!(palette("123:$1:0:0"), ViewerPalette::Waiting);
+        assert_eq!(palette("123:$1:0:0\n123:$1:0:1"), ViewerPalette::Ready);
+        assert_eq!(
+            palette("123:$1:1:1\n123:$10:0:1\n321:$1:0:1"),
+            ViewerPalette::Waiting
+        );
+    }
 
     #[test]
     fn snapshot_distinguishes_local_policies_from_inheritance() {
@@ -908,16 +969,21 @@ mod tests {
                 cwd.into(),
                 PLACEHOLDER.iter().map(|arg| arg.to_string()).collect(),
                 None,
+                false,
             )
         };
         let restored = restore_with(
             &saved,
             &mut SharedWindows::new(),
             Some(config),
-            false,
+            true,
             replay,
         )
         .unwrap();
+        assert!(
+            restored.deferred.is_empty(),
+            "plain panes should not wait for a viewer"
+        );
         assert!(restored.issues.is_empty(), "{:?}", restored.issues);
         let captures = capture_windows(&socket, &restored.identity.session_id).unwrap();
         assert_eq!(
@@ -992,6 +1058,7 @@ mod tests {
                     .map(String::from)
                     .to_vec(),
                 None,
+                true,
             )
         };
         let count = saved
@@ -1025,7 +1092,10 @@ mod tests {
             &mut SharedWindows::new(),
             Some(config),
             true,
-            replay,
+            |pane| {
+                let (cwd, argv, detail, _) = replay(pane);
+                (cwd, argv, detail, true)
+            },
         )
         .unwrap();
         start_viewed_programs(

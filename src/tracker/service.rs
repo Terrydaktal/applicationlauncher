@@ -7,6 +7,11 @@ use std::os::unix::fs::PermissionsExt;
 
 use zbus::interface;
 
+mod reconciliation;
+use reconciliation::restore_report_succeeded;
+#[cfg(test)]
+use reconciliation::{layout_reconciliation_poll_interval, unsupported_layout_adjustments};
+
 use super::database::{PERIODIC_SNAPSHOT_INTERVAL_MS, TrackerDatabase, periodic_snapshot_delay};
 use super::{
     FEED_PATH, HistoryEntry, RestoreReport, RestoreSpec, SERVICE_NAME, TRACKER_PATH, TrackedWindow,
@@ -1523,308 +1528,6 @@ impl Runtime {
         }
         Ok(stale_ids.len())
     }
-
-    fn schedule_layout_reconciliation(
-        &self,
-        pending: Vec<super::restore::PendingRestore>,
-        history_id: Option<i64>,
-        baseline_ids: HashSet<String>,
-        claim: Option<String>,
-        operation_id: String,
-    ) {
-        let runtime = self.clone();
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let outputs = super::restore::current_output_geometries();
-            let mut progress = HashMap::<usize, LayoutProgress>::new();
-            let mut matched_ids = HashMap::<usize, String>::new();
-            let mut completed = HashSet::<usize>::new();
-            loop {
-                let current = runtime.windows();
-                let now = Instant::now();
-                let used_ids = matched_ids.values().cloned().collect::<HashSet<_>>();
-                let waiting_indices = (0..pending.len())
-                    .filter(|index| !matched_ids.contains_key(index))
-                    .collect::<Vec<_>>();
-                let waiting = waiting_indices
-                    .iter()
-                    .map(|index| pending[*index].clone())
-                    .collect::<Vec<_>>();
-                for assignment in super::restore::assign_pending_windows(
-                    &waiting,
-                    &current,
-                    &baseline_ids,
-                    &used_ids,
-                ) {
-                    let pending_index = waiting_indices[assignment.pending_index];
-                    let item = &pending[pending_index];
-                    let target = super::restore::layout_target(&item.wanted, &outputs);
-                    let apply_result = super::restore::apply_layout_once(
-                        &assignment.window_id,
-                        &item.wanted,
-                        &target,
-                    );
-                    let last_mismatch = apply_result.err();
-                    runtime.update_restore_outcome(
-                        &operation_id,
-                        item.outcome_index,
-                        Some(assignment.window_id.clone()),
-                        super::RestoreOutcomeStatus::Pending,
-                        "Matched a KWin window and applied its saved layout; verification is pending"
-                            .into(),
-                    );
-                    matched_ids.insert(pending_index, assignment.window_id.clone());
-                    progress.insert(
-                        pending_index,
-                        LayoutProgress {
-                            current_window_id: assignment.window_id,
-                            target,
-                            attempts: 1,
-                            exact_observations: 0,
-                            verify_after: now + LAYOUT_VERIFY_INITIAL_DELAY,
-                            ambiguous_match: assignment.ambiguous,
-                            last_mismatch,
-                        },
-                    );
-                }
-
-                let due = progress
-                    .iter()
-                    .filter(|(index, state)| {
-                        !completed.contains(index) && now >= state.verify_after
-                    })
-                    .map(|(index, _)| *index)
-                    .collect::<Vec<_>>();
-                for pending_index in due {
-                    let item = &pending[pending_index];
-                    let Some(state) = progress.get_mut(&pending_index) else {
-                        continue;
-                    };
-                    let Some(actual) = current
-                        .iter()
-                        .find(|window| window.id == state.current_window_id)
-                    else {
-                        state.last_mismatch = Some("The matched KWin window disappeared".into());
-                        if now < deadline {
-                            matched_ids.remove(&pending_index);
-                            progress.remove(&pending_index);
-                        }
-                        continue;
-                    };
-                    match super::restore::verify_layout(actual, &item.wanted, &state.target) {
-                        Ok(()) if state.exact_observations == 0 => {
-                            state.exact_observations = 1;
-                            state.verify_after = now + LAYOUT_VERIFY_CONFIRM_DELAY;
-                        }
-                        Ok(()) => {
-                            let mut qualifications = Vec::new();
-                            if let Some(note) = &item.partial_note {
-                                qualifications.push(note.clone());
-                            }
-                            if let Some(adjustment) = state.target.adjustment.clone() {
-                                qualifications.push(adjustment);
-                            }
-                            if state.ambiguous_match {
-                                qualifications.push(
-                                    "multiple windows had equally strong identity metadata".into(),
-                                );
-                            }
-                            qualifications
-                                .extend(unsupported_layout_adjustments(&item.wanted, actual));
-                            let status = if qualifications.is_empty() {
-                                super::RestoreOutcomeStatus::Exact
-                            } else {
-                                super::RestoreOutcomeStatus::Adjusted
-                            };
-                            let mut detail = format!(
-                                "Verified geometry and supported window state after {} layout attempt{}",
-                                state.attempts,
-                                if state.attempts == 1 { "" } else { "s" }
-                            );
-                            if !qualifications.is_empty() {
-                                detail.push_str(": ");
-                                detail.push_str(&qualifications.join("; "));
-                            }
-                            runtime.update_restore_outcome(
-                                &operation_id,
-                                item.outcome_index,
-                                Some(state.current_window_id.clone()),
-                                status,
-                                detail,
-                            );
-                            completed.insert(pending_index);
-                        }
-                        Err(mismatch) if state.attempts < LAYOUT_APPLY_ATTEMPTS => {
-                            state.last_mismatch = Some(mismatch);
-                            state.attempts += 1;
-                            if let Err(err) = super::restore::apply_layout_once(
-                                &state.current_window_id,
-                                &item.wanted,
-                                &state.target,
-                            ) {
-                                state.last_mismatch = Some(err);
-                            }
-                            state.exact_observations = 0;
-                            state.verify_after = now
-                                + if state.attempts == LAYOUT_APPLY_ATTEMPTS {
-                                    LAYOUT_VERIFY_FINAL_DELAY
-                                } else {
-                                    LAYOUT_VERIFY_CONFIRM_DELAY
-                                };
-                        }
-                        Err(mismatch) => {
-                            state.last_mismatch = Some(mismatch);
-                            let detail = format!(
-                                "Window appeared, but its application or KWin retained a different layout after {} attempts: {}",
-                                state.attempts,
-                                state.last_mismatch.as_deref().unwrap_or("unknown mismatch")
-                            );
-                            runtime.add_restore_failure(
-                                &operation_id,
-                                format!("{}: {detail}", item.wanted.title),
-                            );
-                            runtime.update_restore_outcome(
-                                &operation_id,
-                                item.outcome_index,
-                                Some(state.current_window_id.clone()),
-                                super::RestoreOutcomeStatus::Failed,
-                                detail,
-                            );
-                            completed.insert(pending_index);
-                        }
-                    }
-                }
-
-                if completed.len() == pending.len() {
-                    break;
-                }
-                if now >= deadline {
-                    for (pending_index, item) in pending.iter().enumerate() {
-                        if completed.contains(&pending_index) {
-                            continue;
-                        }
-                        let detail = progress
-                            .get(&pending_index)
-                            .and_then(|state| state.last_mismatch.clone())
-                            .map(|mismatch| format!("Layout verification timed out: {mismatch}"))
-                            .unwrap_or_else(|| {
-                                if item.launched {
-                                    "No new matching KWin window appeared within 20 seconds".into()
-                                } else {
-                                    "The matched KWin window was unavailable during reconciliation"
-                                        .into()
-                                }
-                            });
-                        runtime.add_restore_failure(
-                            &operation_id,
-                            format!("{}: {detail}", item.wanted.title),
-                        );
-                        runtime.update_restore_outcome(
-                            &operation_id,
-                            item.outcome_index,
-                            matched_ids.get(&pending_index).cloned(),
-                            super::RestoreOutcomeStatus::Failed,
-                            detail,
-                        );
-                    }
-                    break;
-                }
-                std::thread::sleep(layout_reconciliation_poll_interval(started.elapsed()));
-            }
-
-            let stacked = matched_ids
-                .iter()
-                .filter(|(index, _)| completed.contains(index))
-                .map(|(index, id)| (pending[*index].wanted.clone(), id.clone()))
-                .collect::<Vec<_>>();
-            if let Err(err) = super::restore::restore_stacking(&stacked) {
-                runtime.add_restore_failure(
-                    &operation_id,
-                    format!("Could not restore window stacking order: {err}"),
-                );
-            }
-
-            let current_window_ids = runtime
-                .0
-                .state
-                .lock()
-                .unwrap()
-                .windows
-                .keys()
-                .cloned()
-                .collect::<HashSet<_>>();
-            let all_windows_appeared = matched_ids.len() == pending.len()
-                && matched_ids
-                    .values()
-                    .all(|window_id| current_window_ids.contains(window_id));
-            if all_windows_appeared {
-                if let Some(history_id) = history_id {
-                    match runtime
-                        .0
-                        .database
-                        .lock()
-                        .unwrap()
-                        .remove_history(history_id)
-                    {
-                        Ok(()) => {
-                            let mut state = runtime.0.state.lock().unwrap();
-                            state.history_generation = state.history_generation.wrapping_add(1);
-                            state.history_restore_retry_after.remove(&history_id);
-                        }
-                        Err(err) => runtime.add_restore_failure(
-                            &operation_id,
-                            format!("Restored the window but could not remove history entry {history_id}: {err}"),
-                        ),
-                    }
-                }
-            } else if let Some(history_id) = history_id {
-                runtime.defer_history_restore(history_id, "window_match_timeout");
-            }
-            if let Some(claim) = claim.as_deref() {
-                runtime.release_restore(claim);
-            }
-            runtime.finish_restore_report(&operation_id);
-        });
-    }
-}
-
-fn layout_reconciliation_poll_interval(elapsed: Duration) -> Duration {
-    if elapsed < LAYOUT_RECONCILIATION_FAST_PERIOD {
-        LAYOUT_RECONCILIATION_FAST_POLL
-    } else {
-        LAYOUT_RECONCILIATION_SLOW_POLL
-    }
-}
-
-fn unsupported_layout_adjustments(wanted: &TrackedWindow, actual: &TrackedWindow) -> Vec<String> {
-    let mut adjustments = Vec::new();
-    if !wanted.activities.is_empty()
-        && wanted.activities.iter().collect::<HashSet<_>>()
-            != actual.activities.iter().collect::<HashSet<_>>()
-    {
-        adjustments.push(
-            "Plasma activity membership differs from the saved state and cannot be applied by kdotool"
-                .into(),
-        );
-    }
-    if wanted.skip_switcher != actual.skip_switcher {
-        adjustments.push(
-            "skip-switcher state differs from the saved state and cannot be applied by kdotool"
-                .into(),
-        );
-    }
-    adjustments
-}
-
-fn restore_report_succeeded(report: &RestoreReport) -> bool {
-    report.failures.is_empty()
-        && report.outcomes.iter().all(|outcome| {
-            matches!(
-                outcome.status,
-                super::RestoreOutcomeStatus::Exact | super::RestoreOutcomeStatus::Adjusted
-            )
-        })
 }
 
 fn is_attention_terminal(window: &TrackedWindow) -> bool {
@@ -2429,15 +2132,17 @@ impl TrackerApi {
             let snapshot = snapshot.ok_or_else(|| format!("Snapshot {id} does not exist"))?;
             let claim = format!("snapshot:{id}");
             self.0.claim_restore(claim.clone())?;
-            let prepared = super::restore::prepare_workspace_restore(&snapshot, &self.0.windows());
+            let prepared =
+                super::restore::prepare_workspace_restore(&snapshot, &self.0.windows());
             let report = self.0.register_restore_report(prepared.report);
-            if !prepared.pending.is_empty() {
+            if report.in_progress {
                 self.0.schedule_layout_reconciliation(
                     prepared.pending,
                     None,
                     prepared.baseline_ids,
                     Some(claim),
                     report.operation_id.clone().unwrap(),
+                    prepared.tmux_startups,
                 );
             } else {
                 self.0.release_restore(&claim);
@@ -2465,9 +2170,10 @@ impl TrackerApi {
         let result = snapshot.and_then(|snapshot| {
             let claim = "recovery".to_string();
             self.0.claim_restore(claim.clone())?;
-            let prepared = super::restore::prepare_workspace_restore(&snapshot, &self.0.windows());
+            let prepared =
+                super::restore::prepare_workspace_restore(&snapshot, &self.0.windows());
             let report = self.0.register_restore_report(prepared.report);
-            if !prepared.pending.is_empty() {
+            if report.in_progress {
                 self.0
                     .0
                     .state
@@ -2481,6 +2187,7 @@ impl TrackerApi {
                     prepared.baseline_ids,
                     Some(claim),
                     report.operation_id.clone().unwrap(),
+                    prepared.tmux_startups,
                 );
             } else {
                 self.0.release_restore(&claim);
@@ -2619,6 +2326,7 @@ fn reopen_history_entry(runtime: &Runtime, id: i64) -> Result<RestoreReport, Str
             baseline_ids,
             Some(claim),
             report.operation_id.clone().unwrap(),
+            prepared.tmux_startups,
         );
     } else {
         runtime.release_restore(&claim);
