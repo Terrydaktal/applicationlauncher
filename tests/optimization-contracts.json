@@ -37,19 +37,19 @@
       "id": "OPT-06", "owner": "src/tracker/service.rs",
       "contract": "Incremental IPC converges to exact latest state after delayed consumption, removals, reconnect and legacy fallback",
       "bound": "4096 journal IDs or queued UI events, then authoritative resynchronization",
-      "tests": [{"path": "src/tracker/service.rs", "cases": ["incremental_tracker_feed_coalesces_latest_state_and_removed_ids", "bounded_tracker_journal_and_dirty_set_fall_back_to_full_resynchronization", "delayed_incremental_consumers_receive_exact_end_state", "private_bus_incremental_feed_and_legacy_fallback_preserve_end_state"]}, {"path": "src/windows/kwin.rs", "cases": ["inactive_ui_backlog_overflow_replaces_tombstones_with_authoritative_latest_state"]}]
+      "tests": [{"path": "src/tracker/service/tests.rs", "cases": ["incremental_tracker_feed_coalesces_latest_state_and_removed_ids", "bounded_tracker_journal_and_dirty_set_fall_back_to_full_resynchronization", "delayed_incremental_consumers_receive_exact_end_state", "private_bus_incremental_feed_and_legacy_fallback_preserve_end_state"]}, {"path": "src/windows/kwin.rs", "cases": ["inactive_ui_backlog_overflow_replaces_tombstones_with_authoritative_latest_state"]}]
     },
     {
       "id": "OPT-07", "owner": "src/tracker/service.rs",
       "contract": "Persist durable changes transactionally, preserve untouched records and concurrent dirty revisions, keep restore metadata fresh",
       "bound": "4096 dirty IDs then full write; restore metadata expires after 500 ms",
-      "tests": [{"path": "src/tracker/database.rs", "cases": ["current_window_delta_writes_only_changed_ids_and_preserves_other_records", "persistence_ignores_spinner_and_attention_frames_but_preserves_real_changes"]}, {"path": "src/tracker/service.rs", "cases": ["persistence_in_flight_retains_newer_dirty_revisions", "restore_spec_cache_expires_without_postponement_and_rechecks_identity", "transient_tracker_frames_publish_without_scheduling_database_writes"]}]
+      "tests": [{"path": "src/tracker/database.rs", "cases": ["current_window_delta_writes_only_changed_ids_and_preserves_other_records", "persistence_ignores_spinner_and_attention_frames_but_preserves_real_changes"]}, {"path": "src/tracker/service/tests.rs", "cases": ["persistence_in_flight_retains_newer_dirty_revisions", "restore_spec_cache_expires_without_postponement_and_rechecks_identity", "transient_tracker_frames_publish_without_scheduling_database_writes"]}]
     },
     {
       "id": "OPT-08", "owner": "src/app/mod.rs",
       "contract": "History/session lists refresh only on generation/run changes; successful mutations increment generation",
       "bound": "One refresh worker and reusable connection per history popup",
-      "tests": [{"path": "src/tracker/service.rs", "cases": ["history_generation_tracks_manual_snapshot_creation_and_deletion"]}]
+      "tests": [{"path": "src/tracker/service/tests.rs", "cases": ["history_generation_tracks_manual_snapshot_creation_and_deletion"]}]
     },
     {
       "id": "OPT-09", "owner": "src/launch/desktop.rs",

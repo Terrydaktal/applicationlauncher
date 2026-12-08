@@ -900,3 +900,4 @@ fn hidden_and_non_application_desktop_entries_are_not_reopenable() {
     std::fs::remove_dir_all(root).unwrap();
 }
 use super::layout::{activation_args, parse_output_geometries, run_layout_batch, stacking_args};
+use super::matching::{stable_window_title, window_match_score};
