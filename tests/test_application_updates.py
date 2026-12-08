@@ -1138,6 +1138,47 @@ class PrivateTmux(unittest.TestCase):
         self.assertEqual([event["attempt"] for event in events if event["phase"] == "startup_failed"], [1])
         self.assertEqual([event["attempt"] for event in events if event["phase"] == "starting_server"], [1, 2])
 
+    def test_server_rollback_restarts_agy_with_the_prepared_login_context(self):
+        self.tmux("split-window", "-d", "-h", "/usr/bin/bash", "--noprofile", "--norc")
+        plan = dict(self.wait_shells(), input={})
+        first, second = plan["programs"].values()
+        marker = self.root / "agy-environment"
+        first["program"].update(kind="agy", argv=[
+            "/usr/bin/bash", "-c", 'printf "%s" "$XDG_CONFIG_HOME" > "$1"; exec /usr/bin/sleep 60',
+            "--", str(marker),
+        ])
+        original_pid = plan["server"]["process"]["pid"]
+
+        def stop_fixture(program):
+            if program is second["program"]:
+                raise worker.Refused("The next pane changed")
+            # Exit the captured shell, leaving its original dead pane for rollback.
+            self.tmux("send-keys", "-t", first["pane_id"], "exit", "Enter")
+            deadline = time.monotonic() + 3
+            while self.tmux("display-message", "-p", "-t", first["pane_id"], "#{pane_dead}") != "1" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(worker.same_process(program["process"]))
+
+        def verify_fixture(program, pid):
+            deadline = time.monotonic() + 3
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(marker.read_text(), "private-fixture")
+
+        with patch.object(worker, "inspect", return_value={"plans": {"tmux_server": plan}}), \
+                patch.object(worker, "agy_login_environment", return_value={"XDG_CONFIG_HOME": "private-fixture"}), \
+                patch.object(worker, "verify_program", side_effect=verify_fixture) as verified, \
+                patch.object(worker, "stop_program", side_effect=stop_fixture):
+            result = worker.execute(plan, object(), self.root)
+        self.assertFalse(result["ok"], result)
+        self.assertIn("The next pane changed", result["message"])
+        self.assertNotIn("could not be resumed", result["message"])
+        verified.assert_called_once()
+        self.assertEqual(marker.read_text(), "private-fixture")
+        self.assertEqual(int(self.tmux("display-message", "-p", "#{pid}")), original_pid)
+        self.assertTrue(worker.same_process(second["program"]["process"]))
+
+
     def test_shutdown_acknowledgement_loss_still_restores_sessions_after_the_old_server_exits(self):
         plan = dict(self.wait_shells(), input={})
         original = worker.run_tmux

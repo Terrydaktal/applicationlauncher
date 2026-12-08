@@ -450,7 +450,7 @@ def verify_server_programs(plan, replacement, pane_map, directory):
                     record.update(status="failed", message=f"Application launcher exited (status {exited.get('exit_code', 'unknown')}); inspect this pane's error output and resume only this application")
                 elif isinstance(error, ProcessLookupError):
                     record.update(status="failed", message="The recreated pane's process exited before restoration could be verified")
-                elif time.monotonic() - started >= (120 if program["kind"] == "pi" else 12):
+                elif time.monotonic() - started >= startup_timeout(program):
                     record.update(status="failed", message="Verification timed out: " + record["message"])
                 if record["status"] == "failed":
                     del pending[old_pane]
@@ -470,7 +470,7 @@ def verify_server_programs(plan, replacement, pane_map, directory):
     return progress
 
 
-def recreate_server(plan, directory):
+def recreate_server(plan, directory, commands=None):
     server = plan["server"]
     replacement = None
     session_map, window_map, pane_map, gates = {}, {}, {}, []
@@ -512,7 +512,8 @@ def recreate_server(plan, directory):
         gates.append(gate)
         # A closed gate ensures no duplicate Codex session starts before every binding is rebuilt.
         command = 'while [ ! -f "$1" ]; do sleep 0.05; done; shift; exec "$@"'
-        return ["/bin/sh", "-c", command, "application-update-gate", str(gate), *pane_command(program, receipt)]
+        argv = commands[pane]["argv"] if commands is not None else pane_command(program, receipt)
+        return ["/bin/sh", "-c", command, "application-update-gate", str(gate), *argv]
     for old_session, name, _, _, active_window in plan["sessions"]:
         session_windows = [row for row in plan["windows"] if row[0] == old_session]
         if not session_windows:

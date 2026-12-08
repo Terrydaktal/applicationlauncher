@@ -360,12 +360,6 @@ def require_requested_process(saved, requested):
 
 def selected_program_plan(active, requested):
     require_requested_process(active, requested)
-    if requested is not None and requested["application"] == "agy":
-        if not os.path.isdir(active["cwd"]):
-            raise Refused("The program working directory is unavailable")
-        return agy_plan(active)
-    if kind(active) == "agy":
-        raise Refused("No verified restart recipe for agy")
     return program_plan(active)
 
 
@@ -572,6 +566,10 @@ def execute_locked(plan, system, directory):
             if not any(signature(candidate) == signature(plan) for candidate in current["plans"].values()):
                 raise Refused("The application or terminal bindings changed during the startup check; refresh the preview")
             require_server_clients(plan)
+            launches = {
+                pane: prepare_program_launch(value["program"], descriptors, receipt=restore_receipt(directory, pane))
+                for pane, value in plan["programs"].items()
+            }
             for row in plan["bindings"]:
                 binding = row["binding"]
                 argv = [server["binary"], "-N", "-S", server["socket"], "attach-session", "-t", "=" + row["session_name"]]
@@ -580,10 +578,10 @@ def execute_locked(plan, system, directory):
             restart_event(directory, "tabs_prepared", tabs=[binding_identity(binding) for binding, _ in leases])
             for value in plan["programs"].values():
                 run_tmux(server, "set-option", "-p", "-t", value["pane_id"], "remain-on-exit", "on")
-            for value in plan["programs"].values():
-                if value["program"]["kind"] in {"codex", "pi"}:
-                    interrupted.append(value)
-                stop_program(value["program"])
+            for pane, (program, command) in launches.items():
+                if program["kind"] in AGENT_RECIPES:
+                    interrupted.append((pane, program, command))
+                stop_program(program)
             if not same_process(server["process"]) or file_identity(server["binary"]) != server["installed"]:
                 raise Refused("The tmux server or installed replacement changed before shutdown")
             require_server_clients(plan)
@@ -610,7 +608,7 @@ def execute_locked(plan, system, directory):
                 # the captured identity to exit before deciding whether it failed.
                 restart_event(directory, "shutdown_reply_lost", error=str(shutdown_error))
             restart_event(directory, "server_stopped")
-            gates, pane_map = recreate_server(plan, directory)
+            gates, pane_map = recreate_server(plan, directory, {pane: command for pane, (_, command) in launches.items()})
             for binding, token in leases:
                 system.tab(binding, token, "CommitTabRestart")
             clients = wait_tabs(system, leases)
@@ -648,10 +646,10 @@ def execute_locked(plan, system, directory):
     except Exception as error:
         recovered = True
         if plan["kind"] == "tmux_server" and same_process(plan["server"]["process"]):
-            for pane in interrupted:
-                if not same_process(pane["program"]["process"]):
+            for pane, program, command in interrupted:
+                if not same_process(program["process"]):
                     try:
-                        restart_pane(dict(server=plan["server"], **pane))
+                        rollback_program(plan["server"], plan["programs"][pane], program, command)
                     except Exception:
                         recovered = False
         detail = "; shutdown began: retain the backup and inspect affected tabs before retrying" if committed else "; work may have been interrupted; no force-kill was attempted"

@@ -14,6 +14,11 @@
       "tests": ["embedded_worker_and_saved_restore_expand_the_same_agent_recipes", "test_confirmed_scope_warns_about_busy_and_unverified_codex_without_refusing", "test_activity_is_rechecked_after_preview_and_immediately_before_interruption"]
     },
     {
+      "id": "TERMUPDATE-AGY",
+      "contract": "Whole-window, agy-only and confirmed tmux-server updates share exact conversation planning, graceful exit and replacement verification. The transient login context is prepared before interruption and is reused on rollback without serializing it.",
+      "tests": ["test_exact_update_previews_same_pane_or_native_tab_with_explicit_conversation", "test_whole_window_uses_the_same_agy_plan_and_keeps_login_context_out_of_records", "test_tmux_server_and_selected_program_plan_the_same_verified_agy", "test_server_rollback_restarts_agy_with_the_prepared_login_context", "test_changed_login_context_refuses_to_stop_or_report_verified_restart"]
+    },
+    {
       "id": "TERMUPDATE-RETURN-SHELL",
       "contract": "After a non-tmux application exits, captured dedicated return shells remain alive until the replacement is verified and the original terminal is closed. Their identities and child topology are checked again before handover; new jobs refuse closure rather than being interrupted. Native interrupted recovery keeps the original tab open even if its child exits after failure.",
       "tests": ["test_codex_return_shell_is_not_signalled_before_replacement_verification", "test_return_shell_starting_a_job_or_changing_image_blocks_handover", "test_return_shell_ignores_exited_children_waiting_to_be_reaped", "test_return_shell_permission_failure_is_not_treated_as_process_exit", "test_confirmation_names_the_exact_codex_conversation_not_fish_options", "terminal-update-wayland-codex-in-fish", "terminal-update-wayland-late-application-exit"]

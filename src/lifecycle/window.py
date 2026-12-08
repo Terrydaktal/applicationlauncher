@@ -144,8 +144,6 @@ class WindowUpdate:
                     argv=[pinned, *worker.client_attach_arguments(server, client)[1:]],
                     server=server, session=session, session_name=name, created=str(client["session_created"]), client=client)
             else:
-                if worker.kind(active) == "agy":
-                    raise worker.Refused("No verified restart recipe for agy")
                 program = worker.program_plan(active, executable=pinned)
                 worker.require_idle_codex(program)
             worker.require_dedicated_tree(root, active, program)

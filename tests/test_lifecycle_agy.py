@@ -74,6 +74,81 @@ class AgyUpdates(unittest.TestCase):
                 self.assertEqual(plan["argv"], ["/usr/bin/true", "--conversation", self.session])
                 self.assertIn("--conversation", worker.pane_command(plan)[-1])
 
+    def test_whole_window_uses_the_same_agy_plan_and_keeps_login_context_out_of_records(self):
+        self.presence_fd(self.session)
+        requested = dict(pid=self.saved["pid"], start_ticks=self.saved["start"], application="agy")
+        exact = worker.selected_program_plan(self.saved, requested)
+        job_dir = Path(self.saved["cwd"]) / "update"
+        job_dir.mkdir(mode=0o700)
+        job = window.WindowUpdate({}, object(), job_dir)
+        login = dict.fromkeys(worker.AGY_LOGIN_ENVIRONMENT)
+        login["HOME"] = self.saved["cwd"]
+        login["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/fixture-bus-for-agy"
+        calls = []
+        record = dict(child_pid=self.saved["pid"], foreground_pgid=self.saved["group"], active=True)
+        read_process = worker.process
+
+        def process(pid):
+            if pid == self.saved["pid"] and "stopped" in calls:
+                raise ProcessLookupError(pid)
+            return read_process(pid)
+
+        def remote(action, value=None, **kwargs):
+            calls.append(action)
+            if action == "Capture":
+                return dict(records=[record], capabilities=dict(hold=True))
+            if action == "Stage":
+                staged = value["tabs"][0]
+                args = shlex.split(staged["argv"][-1])
+                self.assertEqual(args[-2:], exact["argv"][1:])
+                self.assertEqual(json.loads(Path(args[4]).read_bytes()), login)
+                self.assertNotIn(login["DBUS_SESSION_BUS_ADDRESS"], json.dumps(staged))
+                self.assertEqual(args[5:7], ["agy", ""])
+                self.assertNotIn("title", staged)
+                probe = subprocess.check_output([*args[:7], "/usr/bin/python3", "python3", "-I", "-c",
+                    "import os;print(os.environ['DBUS_SESSION_BUS_ADDRESS']);print('SSH_CONNECTION' in os.environ)"],
+                    cwd=staged["cwd"], env=dict(os.environ, SSH_CONNECTION="stale-ssh-context"), text=True, timeout=5)
+                self.assertEqual(probe.splitlines(), ["\x1b]2;agy ~\x07" + login["DBUS_SESSION_BUS_ADDRESS"], "False"])
+            if action == "Records":
+                return dict(records=[dict(child_pid=99)])
+            return dict(original_closed=True) if action == "Commit" else {}
+
+        def stopped(plan):
+            self.assertEqual(plan["session_id"], exact["session_id"])
+            self.assertEqual(plan["agy_login_environment"], login)
+            calls.append("stopped")
+
+        def verified(plan, pid):
+            self.assertEqual(pid, 99)
+            self.assertEqual(plan["session_id"], exact["session_id"])
+            self.assertEqual(plan["agy_login_environment"], login)
+            calls.append("verified")
+
+        with (
+            patch.object(window, "worker", worker),
+            patch.dict(os.environ, XDG_STATE_HOME=str(job_dir)),
+            patch.object(job, "remote", side_effect=remote),
+            patch.object(worker, "foreground", return_value=(self.saved, self.saved)),
+            patch.object(worker, "process", side_effect=process),
+            patch.object(worker, "agy_login_environment", return_value=login),
+            patch.object(worker, "stop_program", side_effect=stopped),
+            patch.object(worker, "verify_program", side_effect=verified),
+        ):
+            result = job.run()
+        self.assertTrue(result["ok"], result)
+        self.assertLess(calls.index("Stage"), calls.index("stopped"))
+        self.assertLess(calls.index("verified"), calls.index("Commit"))
+        saved_plan = (job_dir / "restart-plan.json").read_text()
+        self.assertNotIn("agy_login_environment", saved_plan)
+        self.assertNotIn(login["DBUS_SESSION_BUS_ADDRESS"], saved_plan)
+        self.assertEqual(json.loads(saved_plan)["tabs"][0]["program"]["session_id"], self.session)
+
+    def test_tmux_server_and_selected_program_plan_the_same_verified_agy(self):
+        self.presence_fd(self.session)
+        plan = worker.selected_program_plan(self.saved, None)
+        self.assertEqual(plan["argv"][-2:], ["--conversation", self.session])
+        self.assertNotIn("agy_login_environment", plan)
+
     def test_unlocked_ambiguous_and_unsafe_conversation_metadata_is_refused(self):
         fd = self.presence_fd(self.session, locked=False)
         with self.assertRaisesRegex(worker.Refused, "unavailable or ambiguous"):

@@ -186,6 +186,18 @@ def respawn_program(server, pane, program, command, replace_live=True):
     verify_program(program, pid)
 
 
+def rollback_program(server, saved_pane, program, command):
+    pane, root = saved_pane["pane_id"], saved_pane["root"]
+    current = rows(run_tmux(server, "display-message", "-p", "-t", pane,
+                            "#{pane_id}\t#{pane_pid}\t#{pane_dead}"), 3)
+    if len(current) != 1 or current[0][:2] != [pane, str(root["pid"])]:
+        raise Refused("The original pane changed before rollback")
+    dead = current[0][2] == "1"
+    if not dead and (not same_process(root) or kind(root) not in SHELLS or children(root["pid"])):
+        raise Refused("A surviving pane has another job; it was not replaced during rollback")
+    respawn_program(server, pane, program, command, replace_live=not dead)
+
+
 def restart_pane(plan):
     server, pane, program = plan["server"], plan["pane_id"], plan["program"]
     previous_remain = run_tmux(server, "show-options", "-p", "-v", "-t", pane, "remain-on-exit").strip()
