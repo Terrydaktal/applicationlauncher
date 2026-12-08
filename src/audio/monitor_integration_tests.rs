@@ -312,6 +312,42 @@ fn isolated_server_stream_isolation_pause_move_and_disconnect() {
             && engine.snapshot().visualizations.contains_key(&quiet_id)
     });
 
+    bass.amplitude = 0.4;
+    pump_until(&mut engine, &mut [&mut bass, &mut quiet], |engine| {
+        engine.snapshot().visualizations.contains_key(&bass_id)
+    });
+    let quiet_monitor = unsafe { pa::pa_stream_get_index(engine.taps[&quiet_id].stream.as_ptr()) };
+    for mute in [true, false] {
+        unsafe {
+            check_operation(pa::pa_context_set_sink_mute_by_name(
+                engine.context.as_ptr(),
+                c"fixture_other".as_ptr(),
+                i32::from(mute),
+                None,
+                null_mut(),
+            ))
+            .unwrap();
+        }
+        pump_until(&mut engine, &mut [&mut bass, &mut quiet], |engine| {
+            let snapshot = engine.snapshot();
+            let muted = crate::audio::muted_playback_sinks(&snapshot.sink_inputs);
+            let quiet_not_muted_individually = snapshot
+                .sink_inputs
+                .iter()
+                .any(|sink| sink.index == quiet_id && !sink.mute);
+            quiet_not_muted_individually
+                && muted.contains(&quiet_id) == mute
+                && (mute || snapshot.visualizations.contains_key(&quiet_id))
+                && !muted.contains(&bass_id)
+                && snapshot.visualizations.contains_key(&bass_id)
+        });
+        // Keep the same tap so pre-mute samples can still drive the waveform.
+        assert_eq!(
+            unsafe { pa::pa_stream_get_index(engine.taps[&quiet_id].stream.as_ptr()) },
+            quiet_monitor
+        );
+    }
+
     unsafe {
         check_operation(pa::pa_context_set_sink_input_mute(
             engine.context.as_ptr(),
@@ -327,8 +363,11 @@ fn isolated_server_stream_isolation_pause_move_and_disconnect() {
             .inputs
             .get(&quiet_id)
             .is_some_and(|input| input.metadata.mute)
-            && !engine.snapshot().visualizations.contains_key(&quiet_id)
     });
+    assert_eq!(
+        unsafe { pa::pa_stream_get_index(engine.taps[&quiet_id].stream.as_ptr()) },
+        quiet_monitor
+    );
     drop(quiet);
     pump_until(&mut engine, &mut [&mut bass], |engine| {
         !engine.inputs.contains_key(&quiet_id) && !engine.taps.contains_key(&quiet_id)
@@ -397,7 +436,11 @@ fn live_playback_monitor_probe() {
         .inputs
         .values()
         .filter(|input| {
-            sink_input_can_sample(&input.metadata) && engine.outputs.contains_key(&input.sink)
+            sink_input_can_visualize(&input.metadata)
+                && engine
+                    .outputs
+                    .get(&input.sink)
+                    .is_some_and(|output| output.monitor.is_some())
         })
         .count();
     assert_eq!(
@@ -673,7 +716,7 @@ fn cancelled_creating_monitors_do_not_leak_server_recorders() {
         !engine.inputs.is_empty()
     });
     let input = engine.inputs.values().next().unwrap().clone();
-    let output = engine.outputs[&input.sink].clone();
+    let output = engine.outputs[&input.sink].monitor.clone().unwrap();
     for _ in 0..24 {
         let tap = Tap::new(engine.context, &input, &output).unwrap();
         assert!(tap.connecting());

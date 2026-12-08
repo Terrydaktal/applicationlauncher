@@ -16,6 +16,10 @@ pub(crate) use firefox::{
 };
 pub(crate) use monitor::{AudioInbox, STALE_AUDIO_UPDATE, start_audio_monitor};
 
+fn playback_is_muted(sink: &PactlSinkInput) -> bool {
+    sink.mute || sink.output_muted
+}
+
 pub(crate) fn sink_input_can_visualize(sink: &PactlSinkInput) -> bool {
     if sink.corked {
         return false;
@@ -33,9 +37,9 @@ pub(crate) fn sink_input_can_visualize(sink: &PactlSinkInput) -> bool {
     }) {
         return false;
     }
-    // Muted playback has a status pulse, not measured bands. Zero volume on
-    // its own still does not provide playback evidence.
-    sink.mute
+    // Explicit mute is distinct from zero volume. The server may still offer
+    // this stream's signal through its individual monitor.
+    playback_is_muted(sink)
         || sink.volume.is_empty()
         || sink.volume.values().any(|channel| {
             channel
@@ -49,13 +53,9 @@ pub(crate) fn sink_input_can_visualize(sink: &PactlSinkInput) -> bool {
 pub(crate) fn muted_playback_sinks(sink_inputs: &[PactlSinkInput]) -> HashSet<u32> {
     sink_inputs
         .iter()
-        .filter(|sink| sink.mute && sink_input_can_visualize(sink))
+        .filter(|sink| playback_is_muted(sink) && sink_input_can_visualize(sink))
         .map(|sink| sink.index)
         .collect()
-}
-
-fn sink_input_can_sample(sink: &PactlSinkInput) -> bool {
-    !sink.mute && sink_input_can_visualize(sink)
 }
 
 pub(crate) fn app_audio_sink_indices(app: &AppInfo, sink_inputs: &[PactlSinkInput]) -> Vec<u32> {
@@ -99,7 +99,10 @@ pub(crate) fn visualization_for_sinks(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlaybackIndicator {
-    Measured(AudioVisualization),
+    Measured {
+        visual: AudioVisualization,
+        muted: bool,
+    },
     Muted,
 }
 
@@ -109,18 +112,24 @@ pub(crate) fn playback_indicator_for_sinks(
     muted: &HashSet<u32>,
 ) -> Option<PlaybackIndicator> {
     // If any matched stream is producing unmuted sound, show its spectrum.
-    let visuals = indices
-        .iter()
-        .filter(|index| !muted.contains(index))
-        .filter_map(|index| measured.get(index));
-    if let Some(result) = merged_visualization(visuals) {
-        Some(PlaybackIndicator::Measured(result))
-    } else {
+    let spectrum = |is_muted| {
+        merged_visualization(
+            indices
+                .iter()
+                .filter(|index| muted.contains(index) == is_muted)
+                .filter_map(|index| measured.get(index)),
+        )
+        .map(|visual| PlaybackIndicator::Measured {
+            visual,
+            muted: is_muted,
+        })
+    };
+    spectrum(false).or_else(|| spectrum(true)).or_else(|| {
         indices
             .iter()
             .any(|index| muted.contains(index))
             .then_some(PlaybackIndicator::Muted)
-    }
+    })
 }
 
 fn merged_visualization<'a>(
@@ -263,21 +272,13 @@ pub(crate) fn paint_audio_activity_ring(
     let inner_radius = diameter * 0.50 + 0.5;
     let max_bar = outer_radius - inner_radius;
     let bars = 24;
-    let muted_pulse = matches!(activity, PlaybackIndicator::Muted).then(|| {
-        if painter.clip_rect().intersects(rect) {
-            painter
-                .ctx()
-                .request_repaint_after(Duration::from_millis(80));
-        }
-        let time = painter.ctx().input(|input| input.time);
-        0.44 + 0.14 * (time * 4.0).sin() as f32
-    });
+    let red = !matches!(activity, PlaybackIndicator::Measured { muted: false, .. });
 
     for i in 0..bars {
         let t = i as f32 / bars as f32;
         let angle = t * std::f32::consts::TAU;
         let bar_level = match activity {
-            PlaybackIndicator::Measured(visual) => {
+            PlaybackIndicator::Measured { visual, .. } => {
                 let band = i * visual.bands.len() / bars;
                 let next = (band + 1) % visual.bands.len();
                 let fraction = (i * visual.bands.len() % bars) as f32 / bars as f32;
@@ -285,7 +286,7 @@ pub(crate) fn paint_audio_activity_ring(
                     + fraction * f32::from(visual.bands[next]))
                     / 100.0
             }
-            PlaybackIndicator::Muted => muted_pulse.unwrap_or_default(),
+            PlaybackIndicator::Muted => 0.30,
         };
         if bar_level <= 0.0 {
             continue;
@@ -293,7 +294,7 @@ pub(crate) fn paint_audio_activity_ring(
         let outer = inner_radius + max_bar * bar_level;
         let dir = egui::vec2(angle.cos(), angle.sin());
         let alpha = (40.0 + 215.0 * bar_level) as u8;
-        let color = if muted_pulse.is_some() {
+        let color = if red {
             egui::Color32::from_rgba_unmultiplied(255, 70, 79, alpha)
         } else {
             egui::Color32::from_rgba_unmultiplied(
@@ -447,33 +448,28 @@ mod tests {
     fn painted_bars(size: f32, level: u8) -> Vec<([egui::Pos2; 2], egui::Stroke)> {
         indicator_bars(
             size,
-            PlaybackIndicator::Measured(AudioVisualization {
-                peak: level,
-                bands: [level; 8],
-            }),
-            0.0,
+            PlaybackIndicator::Measured {
+                visual: AudioVisualization {
+                    peak: level,
+                    bands: [level; 8],
+                },
+                muted: false,
+            },
         )
     }
 
     fn indicator_bars(
         size: f32,
         activity: PlaybackIndicator,
-        time: f64,
     ) -> Vec<([egui::Pos2; 2], egui::Stroke)> {
         let ctx = egui::Context::default();
-        let output = ctx.run(
-            egui::RawInput {
-                time: Some(time),
-                ..Default::default()
-            },
-            |ctx| {
-                paint_audio_activity_ring(
-                    &ctx.layer_painter(egui::LayerId::background()),
-                    egui::Rect::from_center_size(egui::pos2(100.0, 100.0), egui::vec2(size, size)),
-                    activity,
-                );
-            },
-        );
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            paint_audio_activity_ring(
+                &ctx.layer_painter(egui::LayerId::background()),
+                egui::Rect::from_center_size(egui::pos2(100.0, 100.0), egui::vec2(size, size)),
+                activity,
+            );
+        });
         output
             .shapes
             .into_iter()
@@ -513,18 +509,33 @@ mod tests {
     }
 
     #[test]
-    fn muted_indicator_pulses_red_while_measured_bars_are_blue() {
-        let blue = painted_bars(32.0, 60)[0].1.color;
-        let muted = indicator_bars(32.0, PlaybackIndicator::Muted, 0.0);
-        let pulse_peak = indicator_bars(32.0, PlaybackIndicator::Muted, std::f64::consts::PI / 8.0);
-        assert!(blue.b() > blue.r());
-        assert_eq!(muted.len(), 24);
-        for (([inner, outer], stroke), ([_, peak_outer], peak_stroke)) in
-            muted.iter().zip(pulse_peak)
-        {
-            assert!(stroke.color.r() > stroke.color.b());
-            assert!(inner.distance(peak_outer) > inner.distance(*outer));
-            assert!(peak_stroke.color.a() > stroke.color.a());
+    fn muted_spectrum_changes_colour_without_changing_bar_geometry() {
+        let visual = AudioVisualization {
+            peak: 86,
+            bands: [86, 45, 66, 23, 12, 16, 8, 3],
+        };
+        let blue = indicator_bars(
+            32.0,
+            PlaybackIndicator::Measured {
+                visual,
+                muted: false,
+            },
+        );
+        let red = indicator_bars(
+            32.0,
+            PlaybackIndicator::Measured {
+                visual,
+                muted: true,
+            },
+        );
+        assert_eq!(blue.len(), 24);
+        assert_eq!(red.len(), blue.len());
+        for ((blue_points, blue_stroke), (red_points, red_stroke)) in blue.iter().zip(red) {
+            assert_eq!(*blue_points, red_points);
+            assert_eq!(blue_stroke.width, red_stroke.width);
+            assert_eq!(blue_stroke.color.a(), red_stroke.color.a());
+            assert!(blue_stroke.color.b() > blue_stroke.color.r());
+            assert!(red_stroke.color.r() > red_stroke.color.b());
         }
     }
 
@@ -1014,7 +1025,7 @@ mod tests {
     }
 
     #[test]
-    fn muted_samples_do_not_override_unmuted_playback_or_light_other_icons() {
+    fn muted_samples_are_used_only_when_unmuted_playback_is_absent() {
         let quiet = AudioVisualization {
             peak: 35,
             bands: [35; 8],
@@ -1027,11 +1038,17 @@ mod tests {
         let muted = HashSet::from([1]);
         assert_eq!(
             playback_indicator_for_sinks(&[1], &measured, &muted),
-            Some(PlaybackIndicator::Muted)
+            Some(PlaybackIndicator::Measured {
+                visual: loud,
+                muted: true
+            })
         );
         assert_eq!(
             playback_indicator_for_sinks(&[1, 2], &measured, &muted),
-            Some(PlaybackIndicator::Measured(quiet))
+            Some(PlaybackIndicator::Measured {
+                visual: quiet,
+                muted: false
+            })
         );
         assert_eq!(playback_indicator_for_sinks(&[3], &measured, &muted), None);
     }

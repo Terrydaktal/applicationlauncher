@@ -2,7 +2,7 @@
 //! mixed-output fallback, sample storage, GUI-thread I/O or growing event queue.
 
 use super::analysis::{Analyzer, FRAME_BYTES, SAMPLE_RATE};
-use super::sink_input_can_sample;
+use super::sink_input_can_visualize;
 use crate::models::{AudioCacheUpdate, PactlSinkInput, PactlVolumeChannel};
 use eframe::egui;
 use std::cell::RefCell;
@@ -137,9 +137,14 @@ fn publish(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Output {
+struct MonitorSource {
     monitor_source: u32,
     monitor_name: String,
+}
+
+struct Output {
+    muted: bool,
+    monitor: Option<MonitorSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,8 +176,9 @@ impl Discovery {
         self.inputs_done && self.outputs_done && self.clients_done
     }
 
-    fn resolve_client_identity(&mut self) {
+    fn resolve_stream_metadata(&mut self) {
         for input in self.inputs.values_mut() {
+            input.metadata.output_muted = self.outputs.get(&input.sink).is_some_and(|o| o.muted);
             let Some(client) = self.clients.get(&input.client) else {
                 continue;
             };
@@ -202,7 +208,7 @@ impl Discovery {
 
 struct Tap {
     stream: NonNull<pa::pa_stream>,
-    output: Output,
+    output: MonitorSource,
     client: u32,
     serial: Option<String>,
     analyzer: Analyzer,
@@ -237,7 +243,7 @@ impl Tap {
     fn new(
         context: NonNull<pa::pa_context>,
         input: &Input,
-        output: &Output,
+        output: &MonitorSource,
     ) -> Result<Self, &'static str> {
         let device = CString::new(output.monitor_name.as_str())
             .map_err(|_| "invalid playback monitor name")?;
@@ -512,7 +518,7 @@ impl Engine {
                     return Err("audio discovery failed or exceeded its bounds");
                 }
                 if discovery.query_generation == discovery.generation {
-                    discovery.resolve_client_identity();
+                    discovery.resolve_stream_metadata();
                     self.inputs = std::mem::take(&mut discovery.inputs);
                     self.outputs = std::mem::take(&mut discovery.outputs);
                     discovery.invalidated.clear();
@@ -545,10 +551,14 @@ impl Engine {
             let same_target = !discovery.invalidate_all
                 && !discovery.invalidated.contains(index)
                 && self.inputs.get(index).is_some_and(|input| {
-                    sink_input_can_sample(&input.metadata)
+                    sink_input_can_visualize(&input.metadata)
                         && input.client == tap.client
                         && input.metadata.properties.get("object.serial") == tap.serial.as_ref()
-                        && self.outputs.get(&input.sink) == Some(&tap.output)
+                        && self
+                            .outputs
+                            .get(&input.sink)
+                            .and_then(|o| o.monitor.as_ref())
+                            == Some(&tap.output)
                 });
             if !same_target {
                 remove.push(*index);
@@ -573,7 +583,7 @@ impl Engine {
             if self.taps.contains_key(index)
                 || discovery.invalidate_all
                 || discovery.invalidated.contains(index)
-                || !sink_input_can_sample(&input.metadata)
+                || !sink_input_can_visualize(&input.metadata)
                 || self
                     .retry_at
                     .get(index)
@@ -581,7 +591,11 @@ impl Engine {
             {
                 continue;
             }
-            let Some(output) = self.outputs.get(&input.sink) else {
+            let Some(output) = self
+                .outputs
+                .get(&input.sink)
+                .and_then(|o| o.monitor.as_ref())
+            else {
                 continue;
             };
             match Tap::new(self.context, input, output) {
@@ -708,7 +722,7 @@ extern "C" fn subscription_event(
     state.generation = state.generation.wrapping_add(1);
     state.dirty = true;
     // Attaching/detaching a monitor itself emits CHANGE on PipeWire. Refresh
-    // metadata, then compare identity/device/mute state in step(); replacing a
+    // metadata, then compare identity/device and eligibility in step(); replacing a
     // tap merely because of CHANGE creates a self-sustaining graph-edit loop.
     // NEW/REMOVE still invalidate immediately to protect against index reuse.
     if event & pa::PA_SUBSCRIPTION_EVENT_FACILITY_MASK == pa::PA_SUBSCRIPTION_EVENT_SINK_INPUT
@@ -788,6 +802,7 @@ extern "C" fn input_info(
                 index: info.index,
                 corked: info.corked != 0,
                 mute: info.mute != 0,
+                output_muted: false,
                 volume,
                 properties,
                 process_ancestors: Vec::new(),
@@ -846,18 +861,21 @@ extern "C" fn output_info(
         state.failed = true;
         return;
     }
-    if info.monitor_source != pa::PA_INVALID_INDEX
-        && let Some(name) = unsafe { bounded_string(info.monitor_source_name) }
-        && !name.is_empty()
-    {
-        state.outputs.insert(
-            info.index,
-            Output {
-                monitor_source: info.monitor_source,
-                monitor_name: name,
-            },
-        );
-    }
+    let monitor = (info.monitor_source != pa::PA_INVALID_INDEX)
+        .then(|| unsafe { bounded_string(info.monitor_source_name) })
+        .flatten()
+        .filter(|name| !name.is_empty())
+        .map(|name| MonitorSource {
+            monitor_source: info.monitor_source,
+            monitor_name: name,
+        });
+    state.outputs.insert(
+        info.index,
+        Output {
+            muted: info.mute != 0,
+            monitor,
+        },
+    );
 }
 
 unsafe fn bounded_string(value: *const std::ffi::c_char) -> Option<String> {
@@ -905,6 +923,71 @@ mod tests {
     }
 
     #[test]
+    fn routed_output_mute_changes_only_its_own_streams() {
+        use crate::audio::{PlaybackIndicator, muted_playback_sinks, playback_indicator_for_sinks};
+
+        let input = native_telegram_input();
+        let output = input.sink;
+        let index = input.metadata.index;
+        let mut other = input.clone();
+        other.sink += 1;
+        other.metadata.index += 1;
+        let other_index = other.metadata.index;
+        let mut discovery = Discovery {
+            inputs: BTreeMap::from([(index, input), (other_index, other)]),
+            outputs: HashMap::from([(
+                output,
+                Output {
+                    muted: true,
+                    monitor: None,
+                },
+            )]),
+            ..Default::default()
+        };
+        let visual = AudioVisualization {
+            peak: 70,
+            bands: [45; 8],
+        };
+        let measured = HashMap::from([(index, visual), (other_index, visual)]);
+        let metadata = |discovery: &Discovery| {
+            discovery
+                .inputs
+                .values()
+                .map(|input| input.metadata.clone())
+                .collect::<Vec<_>>()
+        };
+
+        discovery.resolve_stream_metadata();
+        let streams = metadata(&discovery);
+        assert!(!streams[0].mute, "output mute is not a per-stream mute");
+        assert!(sink_input_can_visualize(&streams[0]));
+        assert!(sink_input_can_visualize(&streams[1]));
+        let muted = muted_playback_sinks(&streams);
+        assert_eq!(
+            playback_indicator_for_sinks(&[index], &measured, &muted),
+            Some(PlaybackIndicator::Measured {
+                visual,
+                muted: true
+            })
+        );
+        assert_eq!(
+            playback_indicator_for_sinks(&[other_index], &measured, &muted),
+            Some(PlaybackIndicator::Measured {
+                visual,
+                muted: false
+            })
+        );
+
+        discovery.inputs.get_mut(&index).unwrap().metadata.corked = true;
+        assert!(muted_playback_sinks(&metadata(&discovery)).is_empty());
+        discovery.inputs.get_mut(&index).unwrap().metadata.corked = false;
+        discovery.outputs.get_mut(&output).unwrap().muted = false;
+        discovery.resolve_stream_metadata();
+        let streams = metadata(&discovery);
+        assert!(muted_playback_sinks(&streams).is_empty());
+    }
+
+    #[test]
     fn native_telegram_client_identity_routes_measured_audio_to_its_window_and_app() {
         let input = native_telegram_input();
         let mut unrelated = input.clone();
@@ -932,7 +1015,7 @@ mod tests {
             )
             .is_empty()
         );
-        discovery.resolve_client_identity();
+        discovery.resolve_stream_metadata();
         assert!(
             !discovery.inputs[&999]
                 .metadata
@@ -967,7 +1050,6 @@ mod tests {
             .is_none()
         );
         sinks[0].mute = true;
-        assert!(!sink_input_can_sample(&sinks[0]));
         let cache = crate::audio::build_window_audio_cache(&[window.clone()], &sinks);
         assert_eq!(cache.visualization_sinks[&window.id], [24355]);
         sinks[0].corked = true;
@@ -997,7 +1079,7 @@ mod tests {
             clients: HashMap::from([(24354, client)]),
             ..Default::default()
         };
-        discovery.resolve_client_identity();
+        discovery.resolve_stream_metadata();
         let properties = &discovery.inputs[&24355].metadata.properties;
         assert_eq!(properties["application.name"], "Firefox");
         assert_eq!(properties["application.process.id"], "123");

@@ -22,6 +22,8 @@ pub struct PactlSinkInput {
     pub corked: bool,
     #[serde(default)]
     pub mute: bool,
+    #[serde(skip)]
+    pub output_muted: bool,
     #[serde(default)]
     pub volume: HashMap<String, PactlVolumeChannel>,
     #[serde(default)]
