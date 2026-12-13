@@ -395,6 +395,13 @@ def inspect(payload, system):
     def add(identifier, label, factory):
         try:
             plan = factory()
+            program = plan.get("program", {})
+            if requested is not None and requested["application"] == "pi":
+                build = program.get("pi_build")
+                if not build:
+                    raise Refused("Pi has no verified installed build comparison; nothing was restarted")
+                if build["running"] == build["latest"]:
+                    raise Refused("Pi is already running the latest installed runtime and extensions; nothing was restarted")
             plan["input"] = payload
             plans[identifier] = plan
             activity_warning = None
@@ -526,6 +533,8 @@ def execute_locked(plan, system, directory):
     try:
         if plan["kind"] == "terminal_program":
             binding, program = plan["binding"], plan["program"]
+            if restart_pi_in_supervisor(program, plan["root"]["pid"]):
+                return dict(ok=True, message="Pi updated in its existing supervisor. Backup retained.")
             program, command = prepare_program_launch(program, descriptors)
             token = system.prepare(binding, command["argv"], program["cwd"])
             leases.append((binding, token))

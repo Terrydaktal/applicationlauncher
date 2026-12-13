@@ -230,8 +230,97 @@ def rollback_program(server, saved_pane, program, command):
     respawn_program(server, pane, program, command, replace_live=not dead)
 
 
+def pi_supervisor_fingerprint(program):
+    saved, launcher = program["process"], program["launcher"]
+    environment = read_limited(f"/proc/{saved['pid']}/environ", 128 * 1024).split(b"\0")
+    files = json.loads(pi_environment_value(environment, "QWEN_PI_BUILD_PROFILE_FILES") or "null")
+    if not isinstance(files, list) or not 1 <= len(files) <= 64:
+        raise Refused("Pi has no bounded supervisor profile")
+    # A Node restart must not bless Python code changed since the supervisor loaded it.
+    boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+    started = boot + launcher["start"] / os.sysconf("SC_CLK_TCK")
+    digest = hashlib.sha256()
+    for name in files:
+        if not isinstance(name, str) or not Path(name).is_absolute():
+            raise Refused("Invalid Pi supervisor profile")
+        if Path(name).name == "profile.json":
+            continue  # The supervisor reselects the desktop profile on restart.
+        metadata = os.lstat(name)
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                or metadata.st_mode & 0o022 or metadata.st_ctime > started):
+            raise Refused("Pi's supervisor components changed; full replacement required")
+        digest.update(os.fsencode(name) + b"\0")
+        digest.update(hashlib.sha256(read_limited(name, 4 * 1024 * 1024)).digest())
+    return digest.hexdigest(), environment
+
+
+def pi_restart_channel(program):
+    if (program.get("kind") != "pi" or "pi_build" not in program
+            or program.get("pi_update_from_pin") or not kind(program["launcher"]).startswith("python3")):
+        return None
+    channel = None
+    try:
+        fingerprint, environment = pi_supervisor_fingerprint(program)
+        request = pi_environment_value(environment, "QWEN_PI_RESTART_REQUEST")
+        if not request or not Path(request).is_absolute():
+            return None
+        path = Path(request + ".sock")
+        owned_directory(path.parent)
+        metadata = path.lstat()
+        if (path.parent.lstat().st_mode & 0o077 or not stat.S_ISSOCK(metadata.st_mode)
+                or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077):
+            return None
+        channel = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        channel.settimeout(2)
+        channel.connect(str(path))
+        import struct
+        pid, uid, _ = struct.unpack("3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if pid != program["process"]["pid"] or uid != os.getuid():
+            raise Refused("Pi's restart socket belongs to another process")
+        return channel, dict(schema="coherence.pi.restart.v1", pid=pid,
+            start_ticks=str(program["process"]["start"]), session=program["session_file"],
+            supervisor_fingerprint=fingerprint)
+    except (OSError, ValueError, Refused):
+        if channel is not None:
+            channel.close()
+        return None  # No request was sent; legacy/full replacement remains safe.
+
+
+def restart_pi_in_supervisor(program, root_pid):
+    prepared = pi_restart_channel(program)
+    if prepared is None:
+        return False
+    channel, identity = prepared
+    with channel:
+        if not same_process(program["process"]) or not same_process(program["launcher"]):
+            raise Refused("Pi or its supervisor changed before restart")
+        # Recheck the complete plan immediately before the cooperative request.
+        if plan_identity(pi_plan(process(program["process"]["pid"]))) != plan_identity(program):
+            raise Refused("Pi's session or installed build changed before restart")
+        channel.sendall((json.dumps(dict(identity, action="restart")) + "\n").encode())
+        response = bytearray()
+        while b"\n" not in response:
+            part = channel.recv(4096 - len(response))
+            if not part or len(response) + len(part) >= 4096:
+                raise Refused("Pi restart reply was lost; inspect the session before retrying")
+            response.extend(part)
+        reply = json.loads(response)
+        if reply.get("ok") is not True:
+            raise Refused(reply.get("message", "Pi refused its cooperative restart"))
+    # Never fall back to a disruptive replacement after a request was delivered.
+    deadline = time.monotonic() + startup_timeout(program)
+    while same_process(program["process"]) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if same_process(program["process"]) or not same_process(program["launcher"]):
+        raise Refused("Pi did not restart within its original supervisor")
+    verify_program(program, root_pid)
+    return True
+
+
 def restart_pane(plan):
     server, pane, program = plan["server"], plan["pane_id"], plan["program"]
+    if restart_pi_in_supervisor(program, plan["root"]["pid"]):
+        return
     previous_remain = run_tmux(server, "show-options", "-p", "-v", "-t", pane, "remain-on-exit").strip()
     descriptors = []
     try:

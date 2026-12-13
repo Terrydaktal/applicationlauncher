@@ -565,13 +565,15 @@ class PiSessions(unittest.TestCase):
 
 class ProgramUpdates(unittest.TestCase):
     @contextmanager
-    def preview(self, application, requested, tmux=False, active_start=700):
+    def preview(self, application, requested, tmux=False, active_start=700, pi_build=None):
         root = dict(pid=50, parent=1, foreground=50, executable="/fixture/fish")
         active = dict(pid=60, start=active_start, parent=50, executable=f"/fixture/{application}")
         outer = dict(pid=30, parent=10, executable="/fixture/tmux") if tmux else active
         binding = dict(owner_pid=90, child_pid=10, foreground_pgid=10, active=True, restart_supported=True)
         payload = dict(window_id="window", windows=[dict(id="window", pid=90, title="fixture", **{"class":"xfce4-terminal"})], process=requested)
         program = dict(kind=application, process=active, argv=[f"/fixture/{application}"], cwd="/fixture/work")
+        if pi_build is not None:
+            program["pi_build"] = pi_build
         class System:
             def terminals(self):
                 return [binding]
@@ -605,6 +607,15 @@ class ProgramUpdates(unittest.TestCase):
                     self.assertEqual(set(report["plans"]), {"program"})
                     self.assertEqual(report["plans"]["program"]["input"]["process"], requested)
                     recipe.assert_called_once()
+
+    def test_pi_update_requires_a_verified_difference_not_just_a_restart_recipe(self):
+        requested = dict(pid=60, start_ticks=700, application="pi")
+        for tmux in (False, True):
+            for build, eligible in [(None, False), ({"running": ["a", "b"], "latest": ["a", "b"]}, False),
+                                    ({"running": ["a", "b"], "latest": ["a", "c"]}, True)]:
+                with self.subTest(tmux=tmux, build=build), self.preview("pi", requested, tmux, pi_build=build) as (report, _, _):
+                    self.assertEqual(report["actions"][0]["eligible"], eligible)
+                    self.assertEqual(bool(report["plans"]), eligible)
 
     def test_fish_with_a_foreground_codex_is_blocked_without_retargeting_codex(self):
         for tmux in (False, True):
