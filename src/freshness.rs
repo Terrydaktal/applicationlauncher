@@ -1,4 +1,4 @@
-//! Passive, daemon-owned native executable currency. No programs are executed.
+//! Daemon-owned build currency. Guest Pi status uses a bounded read-only probe.
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
@@ -148,6 +148,7 @@ struct Inspector {
     disks: HashMap<PathBuf, (ArtifactStamp, Option<String>)>,
     approved: HashMap<Target, Image>,
     installations: HashMap<Image, InstallationRoute>,
+    opsec: HashMap<Target, (Instant, Result<Status, String>)>,
 }
 
 struct InstallationRoute {
@@ -198,6 +199,58 @@ impl Inspector {
             || (target.image_ino != 0 && running.ino != target.image_ino)
         {
             return Err("The process identity changed".into());
+        }
+        if running.executable.starts_with("/usr/bin")
+            && running.executable.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(b"python3"))
+            && Path::new(&target.launch_path).ends_with("vm/client.py")
+        {
+            if self.opsec.len() >= LIMIT {
+                self.opsec.clear();
+            }
+            let (checked, status) = self.opsec.entry(target.clone()).or_insert_with(|| {
+                (Instant::now(), opsec_pi_status(target.pid, running.start))
+            });
+            if checked.elapsed() >= Duration::from_secs(4) {
+                *status = opsec_pi_status(target.pid, running.start);
+                *checked = Instant::now();
+            }
+            if image(target.pid)?.0 != running {
+                return Err("The Pi Opsec viewer changed during inspection".into());
+            }
+            let status = status.clone()?;
+            return Ok(Report {
+                status,
+                reason: "Compared Pi releases through the verified guest viewer".into(),
+                start_time: running.start,
+                image_dev: running.dev,
+                image_ino: running.ino,
+                ..Report::unknown(target, "")
+            });
+        }
+        // Pi's JavaScript and extensions can change without replacing Node's ELF.
+        if fs::read_to_string(format!("/proc/{}/comm", target.pid))
+            .is_ok_and(|name| name.trim() == "pi")
+        {
+            let (_, evidence) =
+                program_metadata::interpreted::pi::probe_node_process(target.pid as i32, "pi");
+            let evidence = evidence.ok_or("Pi has no process-bound build evidence")?;
+            use program_metadata::interpreted::pi::BuildStatus;
+            let status = match evidence.status {
+                BuildStatus::Current => Status::Current,
+                BuildStatus::RestartRequired => Status::Outdated,
+                _ => Status::Unknown,
+            };
+            if image(target.pid)?.0 != running {
+                return Err("Pi changed during receipt inspection".into());
+            }
+            return Ok(Report {
+                status,
+                reason: evidence.reason,
+                start_time: running.start,
+                image_dev: running.dev,
+                image_ino: running.ino,
+                ..Report::unknown(target, "")
+            });
         }
         if self.images.len() >= LIMIT && !self.images.contains_key(&running) {
             self.images.clear();
@@ -314,6 +367,18 @@ impl Inspector {
             running_build_id: Some(running_id),
             current_build_id: Some(current_id),
         })
+    }
+}
+
+fn opsec_pi_status(pid: u32, start: u64) -> Result<Status, String> {
+    let mut command = crate::lifecycle::python_script(crate::lifecycle::WORKER)?;
+    command.args(["opsec-pi-status", &pid.to_string(), &start.to_string()]);
+    let output = crate::process::output_with_timeout(command, Duration::from_millis(2300))
+        .map_err(|error| error.to_string())?;
+    match (output.status.success(), output.stdout.as_slice()) {
+        (true, b"\"current\"\n") => Ok(Status::Current),
+        (true, b"\"outdated\"\n") => Ok(Status::Outdated),
+        _ => Err("No verified guest Pi update status".into()),
     }
 }
 
@@ -565,6 +630,33 @@ mod tests {
             let _ = self.child.wait();
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn pi_without_a_receipt_never_inherits_nodes_native_currency() {
+        let mut fixture = Fixture::new();
+        fixture.child.kill().unwrap();
+        fixture.child.wait().unwrap();
+        let alias = fixture.root.join("pi");
+        symlink(fixture.root.join("one"), &alias).unwrap();
+        fixture.child = Command::new(&alias).spawn().unwrap();
+        let (running, _) = image(fixture.child.id()).unwrap();
+        fixture.target = Target {
+            pid: running.pid,
+            start_time: running.start,
+            image_dev: running.dev,
+            image_ino: running.ino,
+            launch_path: alias.to_str().unwrap().into(),
+        };
+        assert_eq!(
+            fs::read_to_string(format!("/proc/{}/comm", running.pid))
+                .unwrap()
+                .trim(),
+            "pi"
+        );
+        let report = Inspector::default().inspect(&fixture.target);
+        assert_eq!(report.status, Status::Unknown);
+        assert!(report.running_build_id.is_none());
     }
 
     #[test]

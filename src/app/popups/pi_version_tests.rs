@@ -1,5 +1,7 @@
 use super::*;
-use crate::windows::versions::{NodeApplication, PiBuildEvidence, PiBuildStatus, ProcessVersion};
+use crate::windows::versions::{
+    NodeApplication, NpmTarget, PiBuildEvidence, PiBuildStatus, ProcessVersion,
+};
 
 fn pi_version(build: Option<PiBuildEvidence>) -> ProcessVersion {
     ProcessVersion {
@@ -124,14 +126,41 @@ fn pi_version_rows_combine_code_fingerprints_without_borrowing_extension_status(
 }
 
 #[test]
+fn pi_version_rows_show_running_and_installed_fork_versions() {
+    let mut build = build(PiBuildStatus::RestartRequired, false, true);
+    build.running_fork_version = Some("0.84.2-fork1.2.9-0".into());
+    build.latest_fork_version = Some("0.84.2-fork1.2.9-1".into());
+    let mut version = pi_version(Some(build));
+    version.application_npm_target = NpmTarget::package("@earendil-works/pi-coding-agent");
+    let latest_npm = "@earendil-works/pi-coding-agent 1.8.0 (npm latest)";
+    version.application_latest_npm_version = Some(latest_npm.into());
+
+    let rows = application_version_rows("Application", Some(&version), false);
+    assert_eq!(
+        row(&rows, "Running version (code fingerprint)").value,
+        format!("0.84.2-fork1.2.9-0 ({})", "a".repeat(64))
+    );
+    assert_eq!(
+        row(&rows, "Installed version (code fingerprint)").value,
+        format!("0.84.2-fork1.2.9-1 ({})", "b".repeat(64))
+    );
+    assert_eq!(row(&rows, "Latest package version (npm)").value, latest_npm);
+}
+
+#[test]
 fn pi_version_rows_keep_stale_running_identity_neutral_without_mispairing_installed_hashes() {
     let mut build = build(PiBuildStatus::Unknown, false, false);
     build.running_version = Some("0.84.1".into());
+    build.running_fork_version = Some("0.84.1-fork1.2.8-3".into());
+    build.latest_fork_version = Some("0.84.2-fork1.2.9-1".into());
     build.reason = "Selected installed Pi and receipt's latest installation differ".into();
     let version = pi_version(Some(build));
     let rows = application_version_rows("Application", Some(&version), false);
     let running = row(&rows, "Running version (code fingerprint)");
-    assert_eq!(running.value, format!("0.84.1 ({})", "a".repeat(64)));
+    assert_eq!(
+        running.value,
+        format!("0.84.1-fork1.2.8-3 ({})", "a".repeat(64))
+    );
     assert_eq!(running.binary_is_current, None);
     let installed = row(&rows, "Installed version (code fingerprint)");
     assert_eq!(installed.value, "0.84.2 (Unknown)");

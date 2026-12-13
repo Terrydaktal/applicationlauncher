@@ -1007,6 +1007,7 @@ pub(super) fn append_pi_build_rows(
     };
     let combine_version = |rows: &mut [InfoPopupRow],
                            label: &str,
+                           fork_version: Option<&str>,
                            fingerprint: Option<&str>,
                            current: Option<bool>| {
         let label = info_metadata_label(role, label);
@@ -1014,7 +1015,7 @@ pub(super) fn append_pi_build_rows(
             row.label = format!("{label} (code fingerprint)");
             row.value = format!(
                 "{} ({})",
-                row.value,
+                fork_version.unwrap_or(&row.value),
                 fingerprint.filter(valid_hash).unwrap_or("Unknown")
             );
             row.binary_is_current = current;
@@ -1023,12 +1024,17 @@ pub(super) fn append_pi_build_rows(
     combine_version(
         running_rows,
         "running version",
+        build.running_fork_version.as_deref(),
         build.running_sdk.as_deref(),
         compare(build.running_sdk.as_deref(), build.latest_sdk.as_deref()),
     );
     combine_version(
         installed_rows,
         "installed version",
+        build
+            .latest_fork_version
+            .as_deref()
+            .filter(|_| build.status != crate::windows::versions::PiBuildStatus::Unknown),
         // An unknown comparison may retain hashes from a different installation
         // or a stale receipt. Do not pair those with the selected package version.
         build

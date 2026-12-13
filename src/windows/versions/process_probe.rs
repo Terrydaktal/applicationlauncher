@@ -583,11 +583,7 @@ fn collect_node_identity(target: &ProcessVersionTarget, name: &str, result: &mut
     if matches!(name, "node" | "nodejs")
         && let Some(program) = target.program.as_deref()
     {
-        result.application = node::probe(target.pid, program);
-        result.application_build = result
-            .application
-            .as_ref()
-            .filter(|application| application.package == pi::PACKAGE)
-            .map(|application| pi::probe(application, target.pid));
+        (result.application, result.application_build) =
+            pi::probe_node_process(target.pid, program);
     }
 }

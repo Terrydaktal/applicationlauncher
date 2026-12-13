@@ -204,16 +204,14 @@ impl ProcessVersionCache {
                     super::PiBuildEvidence::default(),
                 );
             }
-            let application = super::node::probe(request.identity.pid, &request.program)
-                .filter(|application| application.package == super::pi::PACKAGE);
-            let evidence = application
-                .as_ref()
-                .map(|application| super::pi::probe(application, request.identity.pid))
-                .unwrap_or_default();
+            let (application, evidence) =
+                super::pi::probe_node_process(request.identity.pid, &request.program);
             if process_identity_is_current(request.identity, request.executable_identity) {
                 (
-                    application.unwrap_or_else(|| request.application.clone()),
-                    evidence,
+                    application
+                        .filter(|application| application.package == super::pi::PACKAGE)
+                        .unwrap_or_else(|| request.application.clone()),
+                    evidence.unwrap_or_default(),
                 )
             } else {
                 (
