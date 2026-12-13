@@ -39,6 +39,8 @@ pub struct SavedTmuxWindow {
     /// None inherits the server's global window option (also for older snapshots).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     window_size_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remain_on_exit: Option<RemainOnExit>,
     zoomed: bool,
     pub panes: Vec<SavedTmuxPane>,
 }
@@ -47,9 +49,43 @@ pub struct SavedTmuxWindow {
 pub struct SavedTmuxPane {
     index: u32,
     active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remain_on_exit: Option<RemainOnExit>,
     pub restore: TmuxPaneRestore,
     #[serde(skip)]
     pub process: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum RemainOnExit {
+    Off,
+    On,
+    Failed,
+    Key,
+}
+
+impl RemainOnExit {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Failed => "failed",
+            Self::Key => "key",
+        }
+    }
+
+    fn from_option(row: &str) -> Option<Option<Self>> {
+        let (name, value) = row.split_once(' ')?;
+        let policy = [Self::Off, Self::On, Self::Failed, Self::Key]
+            .into_iter()
+            .find(|v| v.name() == value)?;
+        match name {
+            "remain-on-exit*" => Some(None),
+            "remain-on-exit" => Some(Some(policy)),
+            _ => None,
+        }
+    }
 }
 
 fn command(socket: &Path, create: bool, args: &[&str]) -> Result<String, String> {
@@ -285,31 +321,61 @@ fn capture_windows(socket: &Path, session: &str) -> Option<Vec<SavedTmuxWindow>>
         if !numeric_id(id, '@') {
             return None;
         }
-        args.extend(["show-options", "-Aw", "-t", id, "window-size", ";"]);
+        args.extend([
+            "show-options",
+            "-Aw",
+            "-t",
+            id,
+            "window-size",
+            ";",
+            "show-options",
+            "-Aw",
+            "-t",
+            id,
+            "remain-on-exit",
+            ";",
+        ]);
     }
     args.extend(["list-panes", "-s", "-t", session, "-F",
-        "#{window_id}\t#{pane_index}\t#{pane_active}\t#{pane_pid}\t#{pane_current_path}\t#{pane_current_command}"]);
+        "#{window_id}\t#{pane_index}\t#{pane_active}\t#{pane_id}\t#{pane_pid}\t#{pane_current_path}\t#{pane_current_command}"]);
     let inventory = command(socket, false, &args).ok()?;
     let mut rows = inventory.lines();
-    let policies: Vec<_> = rows
-        .by_ref()
-        .take(count)
-        .map(parse_window_size)
+    let policies: Vec<_> = (0..count)
+        .map(|_| {
+            Some((
+                parse_window_size(rows.next()?)?,
+                RemainOnExit::from_option(rows.next()?)?,
+            ))
+        })
         .collect::<Option<_>>()?;
     let mut by_window: HashMap<&str, Vec<SavedTmuxPane>> = HashMap::new();
-    if policies.len() != count || rows.clone().count() > MAX_PANES {
+    let pane_count = rows.clone().count();
+    if !(1..=MAX_PANES).contains(&pane_count) {
         return None;
     }
-    for row in rows {
+    let mut args = Vec::new();
+    for row in rows.clone() {
+        let id = row.split('\t').nth(3)?;
+        if !numeric_id(id, '%') {
+            return None;
+        }
+        args.extend(["show-options", "-Ap", "-t", id, "remain-on-exit", ";"]);
+    }
+    args.pop();
+    let pane_options = command(socket, false, &args).ok()?;
+    if pane_options.lines().count() != pane_count {
+        return None;
+    }
+    for (row, option) in rows.zip(pane_options.lines()) {
         let f = row.split('\t').collect::<Vec<_>>();
-        if f.len() != 6 {
+        if f.len() != 7 {
             return None;
         }
         let (restore, pid) =
-            tmux::parse_pane_with_process(&f[3..].join("\t")).unwrap_or_else(|| {
+            tmux::parse_pane_with_process(&f[4..].join("\t")).unwrap_or_else(|| {
                 (
                     TmuxPaneRestore {
-                        cwd: f[4].into(),
+                        cwd: f[5].into(),
                         kind: "unsupported".into(),
                         ..Default::default()
                     },
@@ -319,6 +385,7 @@ fn capture_windows(socket: &Path, session: &str) -> Option<Vec<SavedTmuxWindow>>
         by_window.entry(f[0]).or_default().push(SavedTmuxPane {
             index: f[1].parse().ok()?,
             active: f[2] == "1",
+            remain_on_exit: RemainOnExit::from_option(option)?,
             restore,
             process: (pid > 0).then_some(pid),
         });
@@ -326,7 +393,7 @@ fn capture_windows(socket: &Path, session: &str) -> Option<Vec<SavedTmuxWindow>>
     let capture = windows
         .lines()
         .zip(policies)
-        .map(|(row, window_size_override)| {
+        .map(|(row, (window_size_override, remain_on_exit))| {
             let f = row.split('\t').collect::<Vec<_>>();
             if f.len() != 7 {
                 return None;
@@ -341,6 +408,7 @@ fn capture_windows(socket: &Path, session: &str) -> Option<Vec<SavedTmuxWindow>>
                 width: f[4].parse().ok()?,
                 height: f[5].parse().ok()?,
                 window_size_override,
+                remain_on_exit,
                 zoomed: f[6] == "1",
                 panes,
             })
@@ -380,6 +448,7 @@ struct DeferredPane {
     id: String,
     cwd: String,
     argv: Vec<String>,
+    remain_on_exit: Option<RemainOnExit>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,6 +520,19 @@ pub(super) fn start_viewed_programs(restores: &mut [RecreatedWorkspace], budget:
                 // No -k: never replace a process the user started during attachment.
                 let mut args = vec!["respawn-pane", "-t", &pane.id, "-c", &pane.cwd];
                 args.extend(pane.argv.iter().map(String::as_str));
+                // Restore policy in the same command queue, only if respawn succeeded.
+                args.push(";");
+                match pane.remain_on_exit {
+                    Some(value) => args.extend([
+                        "set-option",
+                        "-p",
+                        "-t",
+                        &pane.id,
+                        "remain-on-exit",
+                        value.name(),
+                    ]),
+                    None => args.extend(["set-option", "-pu", "-t", &pane.id, "remain-on-exit"]),
+                }
                 if let Err(error) = command(socket, false, &args) {
                     r.issues.push(format!("Pane {}: {error}", pane.id));
                 }
@@ -643,6 +725,9 @@ fn restore_with(
             if panes.len() != window.panes.len() {
                 return Err("Wrong number of reconstructed tmux panes".into());
             }
+            if let Some(value) = window.remain_on_exit {
+                call(&["set-option", "-w", "-t", id, "remain-on-exit", value.name()])?;
+            }
             linked.push((key(&window.source), (socket_id, id.clone())));
             starts.extend(
                 window
@@ -688,14 +773,31 @@ fn restore_with(
         if let Some(note) = qualification {
             issues.push(format!("Window {window}, pane {}: {note}", pane.index));
         }
-        // Keep the rebuilt pane address even if the process immediately exits.
-        if let Err(error) = call(&["set-option", "-p", "-t", &id, "remain-on-exit", "on"]) {
+        let deferred_start = has_viewer && needs_palette;
+        // Only the short-lived palette placeholder must survive a successful exit.
+        if let Some(policy) = if deferred_start {
+            Some(RemainOnExit::On)
+        } else {
+            pane.remain_on_exit
+        } && let Err(error) = call(&[
+            "set-option",
+            "-p",
+            "-t",
+            &id,
+            "remain-on-exit",
+            policy.name(),
+        ]) {
             issues.push(format!("Window {window}, pane {}: {error}", pane.index));
             continue;
         }
-        if has_viewer && needs_palette {
+        if deferred_start {
             match call(&["respawn-pane", "-k", "-t", &id, "/bin/true"]) {
-                Ok(_) => deferred.push(DeferredPane { id, cwd, argv }),
+                Ok(_) => deferred.push(DeferredPane {
+                    id,
+                    cwd,
+                    argv,
+                    remain_on_exit: pane.remain_on_exit,
+                }),
                 Err(error) => issues.push(format!("Window {window}, pane {}: {error}", pane.index)),
             }
             continue;
@@ -937,6 +1039,26 @@ mod tests {
             ],
         )
         .unwrap();
+        command(
+            &socket,
+            false,
+            &[
+                "set-option",
+                "-w",
+                "-t",
+                "workspace:4",
+                "remain-on-exit",
+                "failed",
+                ";",
+                "set-option",
+                "-p",
+                "-t",
+                "workspace:4",
+                "remain-on-exit",
+                "on",
+            ],
+        )
+        .unwrap();
         let saved = SavedTmuxWorkspace {
             windows: capture_windows(&socket, &identity.session_id).unwrap(),
             identity,
@@ -994,6 +1116,9 @@ mod tests {
         );
         assert!(restored.issues.is_empty(), "{:?}", restored.issues);
         let captures = capture_windows(&socket, &restored.identity.session_id).unwrap();
+        assert_eq!(captures[0].panes[0].remain_on_exit, None);
+        assert_eq!(captures[2].remain_on_exit, Some(RemainOnExit::Failed));
+        assert_eq!(captures[2].panes[0].remain_on_exit, Some(RemainOnExit::On));
         assert_eq!(
             captures
                 .iter()
@@ -1093,6 +1218,26 @@ mod tests {
         start_viewed_programs(std::slice::from_mut(&mut restored), Duration::from_secs(5));
         assert!(viewer.wait_with_output().unwrap().status.success());
         assert!(restored.issues.is_empty(), "{:?}", restored.issues);
+        // All palette probes exited successfully. Only the explicitly retained pane survives.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let panes = command(
+                &socket,
+                false,
+                &[
+                    "list-panes",
+                    "-a",
+                    "-F",
+                    "#{window_index}:#{pane_dead}:#{remain-on-exit}",
+                ],
+            )
+            .unwrap();
+            if panes.trim() == "4:1:on" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{panes}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         stop();
         let mut unviewed = restore_with(
