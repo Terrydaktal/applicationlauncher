@@ -625,14 +625,16 @@ alone is not proof of active work. Busy or unverified targets are refused.
 The same Codex activity check supplies warnings for explicit program-only and
 tmux-server updates, where confirming the action permits interruption.
 
-Supported non-tmux programs include Fish, Bash, Zsh, Codex, agy, htop and
-nvtop, subject to the captured tab and arguments. Whole-window and agy-only
+Supported non-tmux programs include Fish, Bash, Zsh, Codex, agy, Pi, htop
+and nvtop, subject to the captured tab and arguments. Whole-window and agy-only
 updates use the same exact-conversation checks and preserve the relevant
 login settings without saving them in the plan or embedding them in a startup
 command. Saved restores and live updates share the exact-resume recipes and
 program startup helper. Restore validates the recorded options separately and
-cannot recover a private login environment from an exited process. A non-tmux Pi tab blocks
-whole-window replacement. Pi or agy inside tmux keeps running
+cannot recover a private login environment from an exited process. Direct Pi
+uses the shared Radiance restart recipe, requires an exact conversation and
+an idle process, and verifies the installed runtime and extension fingerprints
+against the new process's startup receipt. Pi or agy inside tmux keeps running
 because the terminal update only reconnects the client. If a window is
 running something the preview cannot safely restart, the entire window
 is not replaced. Bulk updates let you review each window, tab, replacement

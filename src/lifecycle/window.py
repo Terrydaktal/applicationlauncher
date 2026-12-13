@@ -45,7 +45,8 @@ def scope_fingerprint(tabs):
     values = []
     for tab in tabs:
         program = copy.deepcopy(tab["program"])
-        program["argv"][0] = "captured-running-image"
+        if program["kind"] != "pi":
+            program["argv"][0] = "captured-running-image"
         values.append(dict(program=program, record=worker.binding_identity(tab["record"]),
                            active=tab["active"], cwd=tab["cwd"], environment=tab.get("environment", {}),
                            application_target=tab.get("application_target"),
@@ -166,11 +167,12 @@ class WindowUpdate:
         tabs = []
         for record in records:
             root, active = worker.foreground(record["child_pid"], record["foreground_pgid"])
-            if worker.kind(active) == "pi":
-                raise worker.Refused("A non-tmux Pi restart cannot yet preserve the complete loaded runtime/extensions build; no application was stopped")
+            application = worker.kind(active)
+            if application == "pi":
+                program = worker.program_plan(active, verify_pi_build=True)
             original = self.pin(active)
-            target, pinned = self.latest_image(worker.kind(active))
-            if worker.kind(active) == "tmux":
+            target, pinned = self.latest_image(application) if application != "pi" else (None, None)
+            if application == "tmux":
                 worker.require_dedicated_tree(root, active)
                 server, session, name = worker.tmux_client(active)
                 if server["binary"] != target["source"] or server["installed"] != target["image"]:
@@ -182,7 +184,7 @@ class WindowUpdate:
                 program = dict(kind="tmux", process=active, installed=target["image"], cwd=active["cwd"],
                     argv=[pinned, *worker.client_attach_arguments(server, client)[1:]],
                     server=server, session=session, session_name=name, created=str(client["session_created"]), client=client)
-            else:
+            elif application != "pi":
                 program = worker.program_plan(active, executable=pinned)
                 worker.require_idle_codex(program)
             worker.require_dedicated_tree(root, active, program)
@@ -201,8 +203,10 @@ class WindowUpdate:
             command = worker.program_launch_command(program, return_shell=shell, preserve_argv0=True, title=title)
             tab = dict(**command, cwd=program["cwd"], active=record["active"],
                        program=program, record=record, ancestors=ancestors,
-                       application_target=target, original_executable=original,
+                       original_executable=original,
                        environment=worker.terminal_environment(active["pid"]))
+            if target is not None:
+                tab["application_target"] = target
             if shell is not None:
                 tab["return_shell"] = shell
             if title:
@@ -248,7 +252,10 @@ class WindowUpdate:
             if tab["program"]["kind"] == "tmux":
                 self.verify_tmux(tab["program"], active)
             else:
-                fresh = worker.program_plan(active, executable=tab["program"]["argv"][0])
+                if tab["program"]["kind"] == "pi":
+                    fresh = worker.program_plan(active, verify_pi_build=True)
+                else:
+                    fresh = worker.program_plan(active, executable=tab["program"]["argv"][0])
                 if worker.plan_identity(fresh) != worker.plan_identity(tab["program"]):
                     raise worker.Refused("The exact application session or restart options changed")
                 worker.require_idle_codex(fresh)
@@ -495,7 +502,7 @@ class WindowUpdate:
                 description = f"{program['kind']}: {tab['cwd']}"
                 if program["kind"] == "codex":
                     description += f"; conversation {program['argv'][2]}"
-                elif program["kind"] == "agy":
+                elif program["kind"] in {"agy", "pi"}:
                     description += f"; conversation {program['session_id']}"
                 descriptions.append(description)
             attachment_only = all(preserves_program(tab) for tab in self.tabs)

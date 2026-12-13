@@ -110,13 +110,41 @@ class InstalledImages(unittest.TestCase):
             with self.assertRaisesRegex(worker.Refused, "not running the selected installed build"):
                 self.job.verify_replacement()
 
-    def test_unsupported_pi_is_refused_before_selecting_an_executable(self):
+    def test_unverified_pi_refuses_without_using_the_generic_executable_lookup(self):
         active = dict(executable="/fixture/node", arguments=["pi"])
         with patch.object(worker, "foreground", return_value=({}, active)), \
-                patch.object(self.job, "pin", side_effect=AssertionError("Pinned an unsupported runtime")), \
-                patch.object(self.job, "latest_image", side_effect=AssertionError("Selected an unsupported runtime")):
-            with self.assertRaisesRegex(worker.Refused, "non-tmux Pi"):
+                patch.object(self.job, "pin", return_value="/fixture/node"), \
+                patch.object(self.job, "latest_image", side_effect=AssertionError("Looked up an unrelated pi executable")), \
+                patch.object(worker, "program_plan", side_effect=worker.Refused("No exact Pi conversation")) as plan:
+            with self.assertRaisesRegex(worker.Refused, "No exact Pi conversation"):
                 self.job.capture_tabs(dict(records=[dict(child_pid=123, foreground_pgid=123, active=True)]))
+            plan.assert_called_once_with(active, verify_pi_build=True)
+
+    def test_window_pi_uses_the_shared_plan_and_revalidates_before_stopping(self):
+        active = dict(pid=123, start=50, executable="/fixture/node", arguments=["pi"], image=[1], cwd=str(self.root))
+        program = dict(kind="pi", process=active, installed=[2], argv=["/fixture/radiance", "--session", "exact"],
+                       cwd=str(self.root), session_id="exact", pi_build=dict(latest=["runtime", "extensions"]))
+        shell = dict(source="/fixture/fish", executable="/fixture/fish-pinned", argv0="fish", image=[3])
+        record = dict(child_pid=123, foreground_pgid=123, active=True)
+        changed = dict(program, pi_build=dict(latest=["runtime", "changed"]))
+        with patch.object(worker, "foreground", return_value=(active, active)), \
+                patch.object(worker, "program_plan", side_effect=[program, changed]), \
+                patch.object(worker, "terminal_environment", return_value={}), \
+                patch.object(worker, "same_process", return_value=True), \
+                patch.object(self.job, "pin", return_value="/fixture/node-pinned"), \
+                patch.object(self.job, "return_shell", return_value=shell), \
+                patch.object(self.job, "remote", return_value={}), \
+                patch.object(self.job, "latest_image", side_effect=AssertionError("Used native executable selection")), \
+                patch.object(worker, "stop_program") as stop:
+            self.job.tabs = self.job.capture_tabs(dict(records=[record]))
+            tab, = self.job.tabs
+            self.assertIs(tab["program"], program)
+            self.assertNotIn("application_target", tab)
+            self.assertEqual(tab["executable"], shell["executable"])
+            self.assertIn("/fixture/radiance", tab["argv"][-1])
+            with self.assertRaisesRegex(worker.Refused, "changed"):
+                self.job.revalidate()
+            stop.assert_not_called()
 
 
 class TmuxWindowUpdates(unittest.TestCase):
