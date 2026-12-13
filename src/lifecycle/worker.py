@@ -90,24 +90,30 @@ def failure_details(error):
 
 
 @contextmanager
-def operation_lock():
+def lifecycle_lock_file(name):
     base = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "applicationlauncher/lifecycle"
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     metadata = base.lstat()
     if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
         raise Refused("Lifecycle directory is not a private same-user directory")
-    descriptor = os.open(base / "operation.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    descriptor = os.open(base / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077 or metadata.st_nlink != 1:
             raise Refused("Lifecycle lock is not private")
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def operation_lock():
+    with lifecycle_lock_file("operation.lock") as descriptor:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise Refused("Another lifecycle operation is in progress; nothing was stopped") from error
         yield
-    finally:
-        os.close(descriptor)
 
 
 def read_limited(path, limit=LIMIT):

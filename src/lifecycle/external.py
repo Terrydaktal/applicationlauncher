@@ -1,4 +1,5 @@
 """Daemon-owned whole-window replacement, without an updater API in the old terminal."""
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -18,9 +19,14 @@ import lifecycle_worker as worker
 import lifecycle_timing as update_timing
 from lifecycle_window import WindowUpdate, atomic_record, preserves_program, scope_fingerprint
 
-PLACEMENT_XML = """<node><interface name='com.terrydaktal.ApplicationLauncher.Placement1'>
+PLACEMENT_INTERFACE = "com.terrydaktal.ApplicationLauncher.Placement1"
+PLACEMENT_XML = f"""<node><interface name='{PLACEMENT_INTERFACE}'>
 <method name='Result'><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
+<method name='GetResizeUndoRequest'><arg type='s' direction='out'/></method>
 </interface></node>"""
+RESIZE_SERVICE = "com.terrydaktal.ApplicationLauncher.ResizeUndo"
+RESIZE_PATH = "/ResizeUndo"
+RESIZE_ACTION = "ApplicationLauncherResizeHistory"
 
 
 def same_output(saved, current):
@@ -49,13 +55,16 @@ class Desktop:
         self.pending = {}
         self.directory = tempfile.TemporaryDirectory(prefix="launcher-placement-", dir=os.environ.get("XDG_RUNTIME_DIR"))
         self.path = "/LifecyclePlacement/i" + uuid.uuid4().hex
-        node = system.Gio.DBusNodeInfo.new_for_xml(PLACEMENT_XML)
-        self.registration = system.bus.register_object(self.path, node.interfaces[0], self.result, None, None)
+        self.interface = system.Gio.DBusNodeInfo.new_for_xml(PLACEMENT_XML).interfaces[0]
+        self.registration = system.bus.register_object(self.path, self.interface, self.result, None, None)
         self.loop = system.GLib.MainLoop()
         self.thread = threading.Thread(target=self.loop.run, daemon=True)
         self.thread.start()
 
     def result(self, connection, sender, path, interface, method, parameters, invocation):
+        if method != "Result":
+            invocation.return_dbus_error(PLACEMENT_INTERFACE + ".Refused", "No resize history exchange is open")
+            return
         nonce, payload = parameters.unpack()
         if sender != self.owner or len(payload) > 65536 or nonce not in self.pending:
             invocation.return_dbus_error("com.terrydaktal.ApplicationLauncher.Placement1.Refused", "Untrusted placement reply")
@@ -66,7 +75,59 @@ class Desktop:
         event.set()
         invocation.return_value(None)
 
+    @contextmanager
+    def locked(self):
+        # KWin's script loading, replies and unloading form one compositor
+        # transaction. Keep that exchange serial across window workers.
+        with worker.lifecycle_lock_file("window-placement.lock") as descriptor:
+            deadline = time.monotonic() + 15
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as error:
+                    if time.monotonic() >= deadline:
+                        raise worker.Refused("Timed out waiting for the compositor placement lock") from error
+                    time.sleep(0.01)
+            yield
+
     def call(self, action, **values):
+        with self.locked():
+            return self.call_script(action, **values)
+
+    def resize_history(self, action, window, **values):
+        with self.locked():
+            accel, component, interface = "org.kde.kglobalaccel", "/component/kwin", "org.kde.kglobalaccel.Component"
+            shortcuts = self.system.call(accel, component, interface, "shortcutNames")[0]
+            if RESIZE_ACTION not in shortcuts:
+                return None
+            if self.system.dbus("RequestName", "(su)", [RESIZE_SERVICE, 4])[0] != 1:
+                raise worker.Refused("The compositor resize history exchange is already in use")
+            nonce, event, result = uuid.uuid4().hex, threading.Event(), {}
+            self.pending[nonce] = (event, result)
+            payload = json.dumps(dict(action=action, id=window["id"], pid=window["pid"],
+                                      reply=self.system.bus.get_unique_name(), nonce=nonce, **values))
+            registration = None
+
+            def exchange(connection, sender, path, iface, method, parameters, invocation):
+                if method == "GetResizeUndoRequest" and sender == self.owner:
+                    invocation.return_value(self.system.GLib.Variant("(s)", (payload,)))
+                else:
+                    self.result(connection, sender, path, iface, method, parameters, invocation)
+
+            try:
+                registration = self.system.bus.register_object(RESIZE_PATH, self.interface, exchange, None, None)
+                self.system.call(accel, component, interface, "invokeShortcut", "(s)", [RESIZE_ACTION])
+                if not event.wait(3) or not isinstance(result.get("ok"), dict):
+                    raise worker.Refused("The resize-undo script did not answer the handoff")
+                return result["ok"]
+            finally:
+                self.pending.pop(nonce, None)
+                if registration:
+                    self.system.bus.unregister_object(registration)
+                self.system.dbus("ReleaseName", "(s)", [RESIZE_SERVICE])
+
+    def call_script(self, action, **values):
         nonce = uuid.uuid4().hex
         name = "applicationlauncher-placement-" + nonce
         script = Path(self.directory.name) / (nonce + ".js")
@@ -412,7 +473,7 @@ class Backend:
         else: records = [proc_record(self.replacement.pid, "replacement")]
         if worker.file_identity(f"/proc/{self.replacement.pid}/exe") != self.request["external"]["installed"]:
             raise worker.Refused("The replacement terminal executable changed")
-        return dict(records=records, pid=self.replacement.pid)
+        return dict(records=records, pid=self.replacement.pid, replacement_window_id=self.new_window["id"])
 
     def present(self):
         self.records()

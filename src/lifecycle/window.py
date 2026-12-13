@@ -8,6 +8,7 @@ import select
 import signal
 import stat
 import time
+import uuid
 
 import lifecycle_worker as worker
 import lifecycle_timing as update_timing
@@ -28,6 +29,16 @@ def private_request(path):
 
 def atomic_record(path, value):
     worker.atomic_record(path, value)
+
+
+def compositor_window(identifier, pid):
+    if not isinstance(identifier, str) or type(pid) is not int or pid <= 1:
+        return None
+    try:
+        uuid.UUID(identifier)
+    except ValueError:
+        return None
+    return dict(id=identifier, pid=pid)
 
 
 def scope_fingerprint(tabs):
@@ -339,6 +350,7 @@ class WindowUpdate:
             else:
                 worker.verify_program(program, record["child_pid"])
         self.event("applications_verified")
+        return result
 
     def track_closure(self, window, closing=True):
         job = self.request.get("job_id")
@@ -359,6 +371,39 @@ class WindowUpdate:
         desktop = Desktop(self.system)
         stack.callback(desktop.close)
         return desktop
+
+    def capture_resize_history(self, window):
+        if not window:
+            return None
+        try:
+            with ExitStack() as stack:
+                result = self.desktop(stack).resize_history("capture", window)
+            if result is None or result.get("missing"):
+                return None
+            history = result["history"]
+            if not isinstance(history, list) or len(history) > 5 or any(
+                    not isinstance(rect, dict) or set(rect) != {"x", "y", "width", "height"}
+                    or any(type(value) not in (float, int) or not -1e7 <= value <= 1e7 for value in rect.values())
+                    or rect["width"] <= 0 or rect["height"] <= 0 for rect in history):
+                raise worker.Refused("Invalid resize history from the compositor")
+            return history
+        except Exception as error:
+            self.event("resize_history_unavailable", action="capture", error=str(error))
+            return None
+
+    def apply_resize_history(self, original, replacement, history):
+        if not history or not replacement or original["id"] == replacement["id"]:
+            return False
+        try:
+            with ExitStack() as stack:
+                result = self.desktop(stack).resize_history("apply", replacement, source=original["id"], history=history)
+            if not result or result.get("applied") is not True:
+                raise worker.Refused("The replacement window did not accept the resize history")
+            self.event("resize_history_transferred", window_id=replacement["id"], count=len(history))
+            return True
+        except Exception as error:
+            self.event("resize_history_unavailable", action="apply", error=str(error))
+            return False
 
     def discard_tmux_viewer(self, staged):
         saved = self.snapshot["owner"]
@@ -399,7 +444,8 @@ class WindowUpdate:
     def run_locked(self, lock):
         staged = None
         attachment_only = release_attempted = retiring = False
-        original_window = None
+        original_window = resize_source = resize_history = resize_target = None
+        history_transferred = False
         marked_original = False
         try:
             self.publish("preparing", "The lifecycle backend is preparing this exact terminal update")
@@ -439,9 +485,13 @@ class WindowUpdate:
             with self.timings.span("revalidate", attempt=1):
                 self.revalidate()
             original_window = self.snapshot.get("window")
+            if original_window:
+                resize_source = compositor_window(original_window.get("id"), original_window.get("pid"))
+                resize_history = self.capture_resize_history(resize_source)
             with self.timings.span("restart_plan"):
                 atomic_record(self.directory / "restart-plan.json", dict(protocol=1, request=self.request,
                     snapshot=self.snapshot, tabs=self.tabs, scope="terminal and supported applications; preserve tmux servers and panes",
+                    resize_undo_history=resize_history,
                     image_retention="Open descriptors during handover only; no executable backups"))
             self.event("confirmed")
             self.publish("running", "Staging the replacement terminal; original window remains open")
@@ -469,7 +519,10 @@ class WindowUpdate:
                 self.remote("Release", {"present": not attachment_only})
             self.released = True
             with self.timings.span("verify"):
-                self.verify_replacement()
+                verified = self.verify_replacement() or {}
+            if resize_history:
+                resize_target = compositor_window(verified.get("replacement_window_id"), verified.get("pid"))
+                history_transferred = self.apply_resize_history(resize_source, resize_target, resize_history)
             self.track_closure(original_window)
             marked_original = bool(original_window and self.request.get("job_id"))
             retiring = True
@@ -484,6 +537,9 @@ class WindowUpdate:
             with self.timings.span("commit"):
                 committed = self.remote("Commit")
             self.original_closed = bool(committed.get("original_closed"))
+            if resize_history and not history_transferred:
+                target = compositor_window(committed.get("replacement_window_id"), committed.get("replacement_pid"))
+                self.apply_resize_history(resize_source, target, resize_history)
             message = "Terminal and applications updated in place; exact application sessions preserved"
             if any(tab["program"]["kind"] == "agy" for tab in self.tabs):
                 message += ". agy sign-in was not verified."
@@ -502,6 +558,8 @@ class WindowUpdate:
                         recovery = {}
                     else:
                         recovery = self.remote("Recover" if self.interrupted or self.released else "Discard")
+                        if self.released and not history_transferred:
+                            self.apply_resize_history(resize_source, resize_target, resize_history)
                 self.original_closed = bool(recovery.get("original_closed", self.original_closed))
                 if marked_original and not self.original_closed:
                     with ExitStack() as stack:

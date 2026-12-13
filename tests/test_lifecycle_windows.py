@@ -29,10 +29,13 @@ spec = importlib.util.spec_from_file_location("lifecycle_window", SOURCE / "wind
 window = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = window
 spec.loader.exec_module(window)
+OLD_WINDOW = "{96a5a8fe-eabe-4f2b-9f86-7659c1c7a8e2}"
+NEW_WINDOW = "{39ddd2c0-660a-4428-b2ce-179a8bf430d0}"
+UNDO_HISTORY = [dict(x=-150, y=80, width=520, height=440)]
 
 
 class Coordinator(unittest.TestCase):
-    def run_job(self, fault=None, application="codex", capabilities=True, external=False, timings=False, preview_scope=None, return_shell=False):
+    def run_job(self, fault=None, application="codex", capabilities=True, external=False, timings=False, preview_scope=None, return_shell=False, resize=None):
         events, statuses = [], []
         saved = dict(pid=60, start=70, image=[1, 2, 3, 4], cwd="/fixture/project", executable=f"/fixture/{application}")
         record = dict(child_pid=50, foreground_pgid=50, active=True)
@@ -50,6 +53,8 @@ class Coordinator(unittest.TestCase):
                 if action == "Capture":
                     result = dict(records=[record], capabilities=dict(hold=capabilities),
                                   owner=dict(pid=20), installed=saved["image"])
+                    if resize:
+                        result["window"] = dict(id=OLD_WINDOW, pid=20, geometry=dict(x=10, y=20, width=800, height=600))
                 elif action == "Stage":
                     result = dict(pid=90)
                 elif action == "Publish":
@@ -57,10 +62,12 @@ class Coordinator(unittest.TestCase):
                     result = {}
                 elif action == "Records":
                     result = dict(records=[dict(child_pid=80)], pid=90)
+                    if resize != "legacy":
+                        result["replacement_window_id"] = NEW_WINDOW
                 elif action == "Commit":
                     if "verified" not in events:
                         raise AssertionError("Original window was closed before the application was verified")
-                    result = dict(original_closed=True, replacement_pid=90, replacement_window_id="new-window")
+                    result = dict(original_closed=True, replacement_pid=90, replacement_window_id=NEW_WINDOW)
                 else: result = {}
                 return [json.dumps(dict(ok=result))]
         with tempfile.TemporaryDirectory(prefix="lifecycle-order-") as root, ExitStack() as patches:
@@ -95,6 +102,16 @@ class Coordinator(unittest.TestCase):
             patches.enter_context(patch.object(window.WindowUpdate, "verify_tmux", side_effect=verify))
             patches.enter_context(patch.object(window.WindowUpdate, "discard_tmux_viewer",
                 side_effect=lambda staged: events.append(("rolled-back-viewer", staged["pid"]))))
+            if resize:
+                def history(action, identity, **payload):
+                    events.append((action, identity, payload))
+                    if action == "capture":
+                        return dict(history=UNDO_HISTORY)
+                    if resize == "retry" and sum(isinstance(event, tuple) and event[0] == "apply" for event in events) == 1:
+                        raise worker.Refused("Temporary exchange failure")
+                    return dict(applied=True)
+                patches.enter_context(patch.object(window.WindowUpdate, "desktop",
+                    return_value=Mock(resize_history=Mock(side_effect=history))))
             system = System()
             class Backend:
                 def operate(self, action, value):
@@ -132,6 +149,27 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(records["restart-plan.json"]["scope"], "terminal and supported applications; preserve tmux servers and panes")
         self.assertEqual(statuses[-1]["phase"], "complete")
         self.assertTrue(statuses[-1]["original_closed"])
+
+    def test_resize_history_is_saved_before_interruption_and_only_applied_to_verified_id(self):
+        capture = ("capture", dict(id=OLD_WINDOW, pid=20), {})
+        apply = ("apply", dict(id=NEW_WINDOW, pid=90), dict(source=OLD_WINDOW, history=UNDO_HISTORY))
+        for mode, fault in (("current", None), ("legacy", None), ("retry", "Commit"), ("current", "verify")):
+            with self.subTest(mode=mode, fault=fault):
+                result, events, _, records = self.run_job(fault, resize=mode)
+                self.assertEqual(result["ok"], fault is None)
+                self.assertLess(events.index(capture), events.index("stopped"))
+                self.assertEqual(records["restart-plan.json"]["resize_undo_history"], UNDO_HISTORY)
+                self.assertEqual(records["restart-plan.json"]["snapshot"]["window"]["geometry"]["width"], 800)
+                if fault == "verify":
+                    self.assertNotIn(apply, events)
+                elif mode == "legacy":
+                    self.assertLess(events.index("Commit"), events.index(apply))
+                else:
+                    self.assertLess(events.index("verified"), events.index(apply))
+                    self.assertLess(events.index(apply), events.index("Commit"))
+                    if mode == "retry":
+                        self.assertEqual(events.count(apply), 2)
+                        self.assertLess(events.index(apply), events.index("Recover"))
 
     def test_confirmation_names_the_exact_codex_conversation_not_fish_options(self):
         result, _, statuses, _ = self.run_job(return_shell=True)

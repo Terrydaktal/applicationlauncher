@@ -613,8 +613,10 @@ update. The first choice starts validation and shows progress and errors
 inline without opening a second launcher review. The terminal's own
 **Update in Place** menu uses the same daemon policy with its own confirmation.
 
-The replacement uses the same placement. tmux tabs reconnect to their
-existing server and sessions: the server and pane programs keep running.
+The replacement uses the same placement. If the compatible KWin
+`undo-window-resize` script is enabled, the replacement also inherits the last
+five manual resize undo entries. tmux tabs reconnect to their existing server
+and sessions: the server and pane programs keep running.
 Outside tmux, supported shells and programs (including Codex, htop and
 nvtop) restart instead. A direct Codex session must be idle and have an
 identifiable saved conversation. It resumes that exact conversation and
