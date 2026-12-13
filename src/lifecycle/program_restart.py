@@ -71,6 +71,13 @@ def login_context_file(environment, descriptors):
 
 
 def prepare_program_launch(program, descriptors, *, prepared_command=None, **command_options):
+    pin = program.get("pi_restore_pin")
+    if pin:
+        result = subprocess.run([program["argv"][0], *pi_pin_arguments(pin), "--check-pinned-client"],
+                                cwd=program["cwd"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                text=True, timeout=30)
+        if result.returncode:
+            raise Refused("Pi's pinned runtime failed its read-only launch check: " + result.stderr.strip()[:300])
     launch = with_launch_context(program)
     environment_file = None
     if "agy_login_environment" in launch:
@@ -98,11 +105,31 @@ def check_program(program, root_pid):
         raise Refused("The application opened in a different working directory")
     if program["kind"] == "pi":
         # Restoring an exact local conversation does not require an idle model backend.
-        restored = pi_plan(active, require_idle=False)
+        build = program.get("pi_build")
+        pin = program.get("pi_restore_pin")
+        mode = {"preserve_build": True} if pin else {"verify_build": True} if build else {}
+        restored = pi_plan(active, require_idle=False, **mode)
         if any(restored[key] != program[key] for key in ("argv", "session_id", "session_inode", "entry_point", "installed_entry", "installed_launcher")):
             raise Refused("Pi has not opened the planned exact conversation and installed entry point")
-        if "launcher_profile" in program and restored.get("launcher_profile") != program["launcher_profile"]:
+        if ("launcher_profile" in program and not program.get("pi_update_from_pin")
+                and restored.get("launcher_profile") != program["launcher_profile"]):
             raise Refused("Pi has not opened with the planned Radiance supervisor components")
+        if pin and restored.get("pi_restore_pin") != pin:
+            raise Refused("Pi has not loaded its original runtime and ordered extension set")
+        if build:
+            observed = restored["pi_build"]
+            selection = build.get("desktop_selection")
+            # A receipt's composite hash includes its own absolute extension roots.
+            # Old roots + a newer current/profile.json cannot predict a fresh process.
+            selected_extensions = (selection is not None and observed.get("desktop_selection") == selection
+                and observed.get("running_extensions") == selection["extensions"]
+                and observed.get("current") is True and observed["running"] == observed["latest"])
+            extensions_match = (selected_extensions if selection is not None else
+                observed["running"] == build["latest"] and observed["latest"] == build["latest"])
+            if (observed["manifest"] != build["manifest"] or observed["running_entry"] != build["entry"]
+                    or observed["running"][0] != build["latest"][0] or observed["latest"][0] != build["latest"][0]
+                    or not extensions_match):
+                raise Refused("Pi has not loaded the selected installed runtime and extensions")
     elif program["kind"] == "agy":
         if agy_session(active)["session_id"] != program["session_id"]:
             raise Refused("agy has not resumed the planned exact conversation")
@@ -152,16 +179,21 @@ def stop_program(program):
     if program["kind"] != "pi":
         return stop_codex(program["process"])
     saved, launcher = program["process"], program["launcher"]
+    native = program.get("native_connection")
+    managed = [native["process"], *native["descendants"]] if native is not None else []
+    pi_children = {native["process"]["pid"]} if native is not None else set()
     if not same_process(saved):
-        if any(same_process(value) for value in [launcher, *program["helpers"]]):
+        if any(same_process(value) for value in [launcher, *program["helpers"], *managed]):
             raise Refused("Pi exited but its launcher/tunnel is still running; refresh the preview")
         return  # An earlier interrupted server update already stopped the whole chain.
-    if (not same_process(launcher) or children(saved["pid"])
+    if (not same_process(launcher) or set(children(saved["pid"])) != pi_children
             or set(children(launcher["pid"])) != {saved["pid"], *(helper["pid"] for helper in program["helpers"])}
             or any(not same_process(helper) for helper in program["helpers"])):
         raise Refused("Pi's launcher changed or a tool is running; no interruption was attempted")
-    current = pi_plan(process(saved["pid"]))
-    if signature(current) != signature(program):
+    mode = ({"preserve_build": True} if "pi_restore_pin" in program else
+            {"verify_build": True} if "pi_build" in program else {})
+    current = pi_plan(process(saved["pid"]), **mode)
+    if plan_identity(current) != plan_identity(program):
         raise Refused("Pi's session, installed application or launcher changed; no interruption was attempted")
     descriptor = os.pidfd_open(saved["pid"])
     try:
@@ -170,8 +202,8 @@ def stop_program(program):
         signal.pidfd_send_signal(descriptor, signal.SIGTERM)
     finally:
         os.close(descriptor)
-    deadline = time.monotonic() + 5
-    processes = [saved, launcher, *current["helpers"], *current.get("connection_descendants", [])]
+    deadline = time.monotonic() + (10 if managed else 5)
+    processes = [saved, launcher, *current["helpers"], *current.get("connection_descendants", []), *managed]
     while time.monotonic() < deadline:
         if not any(same_process(value) for value in processes):
             return

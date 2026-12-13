@@ -321,7 +321,7 @@ class PiSessions(unittest.TestCase):
              "file": str(self.session), "options": ["--reuse-existing", "--no-install", "--thinking", "xhigh"]}},
             None,
         ])
-        planning.assert_called_once_with(self.saved, require_idle=False)
+        planning.assert_called_once_with(self.saved, require_idle=False, verify_build=False)
 
     def test_pi_history_migration_requires_the_original_identity_and_same_inode(self):
         metadata = self.session.stat()
@@ -427,6 +427,51 @@ class PiSessions(unittest.TestCase):
             worker.verify_program(plan, self.root["pid"])
         self.assertEqual(inspect.call_count, 2)
         sleep.assert_called_once()
+
+    def test_window_pi_receipt_binds_the_radiance_cli_and_verifies_loaded_fingerprints(self):
+        runtime = self.home / "run"
+        receipts = runtime / "pi/processes"
+        for directory in (runtime, receipts.parent, receipts):
+            directory.mkdir(mode=0o700)
+        package = "@earendil-works/pi-coding-agent"
+        package_dir = self.home / "radiance"
+        relative = "dist/bundle/cli.js"
+        entry = package_dir / relative
+        entry.parent.mkdir(parents=True)
+        entry.write_text("fixture; never execute\n")
+        link = self.home / "radiance-bin"
+        link.symlink_to(entry)
+        manifest = package_dir / "coherence-build.json"
+        manifest.write_text(json.dumps(dict(schema="coherence.pi.installed-build.v1", package=package,
+            version="1.8.0", entry_point=relative, sdk_fingerprint="a" * 64, patches_verified=True)))
+        (package_dir / "package.json").write_text(json.dumps(dict(name=package, version="1.8.0", bin={"pi": relative})))
+        now = worker.time.time_ns() // 1_000_000
+        latest = dict(entry_point=str(entry), manifest_path=str(manifest), checked_at_unix_ms=now,
+                      status="restart_required", patches_status="verified",
+                      sdk_fingerprint="a" * 64, extensions_fingerprint="b" * 64)
+        record = dict(schema="coherence.pi.process-build.v1", package=package, uid=os.getuid(),
+                      pid=201, start_ticks="42", captured_at_unix_ms=now, entry_point=str(entry), latest=latest,
+                      package_manifest=str(package_dir / "package.json"),
+                      running=dict(sdk_fingerprint="a" * 64, extensions_fingerprint="c" * 64))
+        receipt = receipts / "201-42.json"
+        receipt.write_text(json.dumps(record))
+        receipt.chmod(0o600)
+        read = worker.read_limited
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(runtime)), \
+                patch.object(worker, "read_limited", side_effect=lambda path, limit=worker.LIMIT:
+                    f"QWEN_PI_LATEST_LAUNCHER={link}".encode() if path == "/proc/201/environ" else read(path, limit)):
+            plan = worker.program_plan(self.saved, verify_pi_build=True)
+            self.assertEqual(plan["entry_point"], str(entry))
+            self.assertNotEqual(plan["entry_point"], str(self.entry))
+            with self.assertRaisesRegex(worker.Refused, "has not loaded the selected"):
+                worker.check_program(plan, self.root["pid"])
+            record["running"]["extensions_fingerprint"] = latest["extensions_fingerprint"]
+            receipt.write_text(json.dumps(record))
+            worker.check_program(plan, self.root["pid"])
+            link.unlink()
+            link.symlink_to(self.entry)
+            with self.assertRaisesRegex(worker.Refused, "installation changed"):
+                worker.program_plan(self.saved, verify_pi_build=True)
 
     def test_restored_pi_can_be_offline_or_have_started_tools_without_loosening_stop_guards(self):
         self.children[self.launcher["pid"]].remove(self.helper["pid"])

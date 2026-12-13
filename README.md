@@ -688,7 +688,12 @@ The backend verifies the launcher, activity marker, session and any owned
 tunnel rather than trusting the process title `pi`. The older Bash route uses
 a verified sealed launcher image. The Python route checks the installed
 interpreter, startup profile, private PID/start-bound connection receipt and
-live port lock. Unrelated SSH workers or active tool jobs still block it.
+live port lock. A configured Radiance desktop profile selects its own Pi
+installation, not the default `pi` on PATH. An offline connection with no
+tunnel can still be verified. The ready managed Qwen4 connection is not
+treated as a tool: its lease, SSH channel and stdin reader must match the
+verified profile. A starting connection, unrelated worker, active tool job
+or missing PID-bound conversation record still blocks the update.
 
 An agy restart uses `--conversation` for the verified save rather than
 `--continue`. The memory-only login environment overlay preserves absent

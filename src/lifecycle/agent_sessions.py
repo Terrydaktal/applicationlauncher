@@ -383,14 +383,24 @@ def pi_session(saved, activity):
     return matches[0]
 
 
+PI_PIN_OPTIONS = {
+    "--pinned-client-profile", "--pinned-pi-entry", "--pinned-sdk-fingerprint", "--pinned-extension",
+}
+
+
 def pi_options(arguments):
     result, index, seen = ["--reuse-existing", "--no-install"], 0, set()
     while index < len(arguments):
         option = arguments[index]
         index += 1
-        if option in seen:
+        if option in seen and option != "--pinned-extension":
             raise Refused("Duplicate Pi launcher option")
         seen.add(option)
+        if option in PI_PIN_OPTIONS:
+            if index >= len(arguments) or not arguments[index] or arguments[index].startswith("-"):
+                raise Refused("Invalid pinned Pi launcher option")
+            index += 1
+            continue
         if option in {"--reuse-existing", "--no-install"}:
             continue
         if option.startswith("--session="):
@@ -441,20 +451,21 @@ def pi_connection_path(environment):
     return Path(paths[0])
 
 
-def pi_connection_receipt(path, supervisor, port):
+def pi_connection_receipt(path, supervisor, port, *, settled_offline=False):
     directory = path.parent.lstat()
     if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid()
             or stat.S_IMODE(directory.st_mode) != 0o700):
         raise Refused("Unsafe Pi backend connection directory")
     record, _ = owned_json(path, private=True)
     timestamp = record.get("updated_at_unix_ms")
-    age = time.time_ns() // 1_000_000 - timestamp if type(timestamp) is int else None
+    age = time.time_ns() // 1_000_000 - timestamp if type(timestamp) is int and timestamp > 0 else None
     if (record.get("schema") != "coherence.pi.backend-connection.v1"
             or record.get("state") not in {"offline", "checking", "ready"}
             or type(record.get("local_port")) is not int or record["local_port"] != port
             or type(record.get("supervisor_pid")) is not int or record["supervisor_pid"] != supervisor["pid"]
             or record.get("supervisor_start_ticks") != str(supervisor["start"])
-            or age is None or not -1000 <= age <= 3000):
+            or age is None or age < -1000
+            or (age > 3000 and not (settled_offline and record["state"] == "offline"))):
         raise Refused("Pi's backend connection receipt does not match its live supervisor")
     return record
 
@@ -601,31 +612,177 @@ def pi_legacy_activity_port(saved):
     return int(ports[0])
 
 
-def pi_python_connection(saved, launcher, executable, remote, port, *, require_idle):
+def pi_environment_value(environment, name):
+    prefix = name.encode("ascii") + b"="
+    values = [os.fsdecode(value.removeprefix(prefix)) for value in environment if value.startswith(prefix)]
+    if len(values) > 1:
+        raise Refused(f"Pi's startup environment has an ambiguous {name}")
+    return values[0] if values else None
+
+
+def pi_python_profile(executable, environment, *, pin=None):
+    source = Path(executable)
+    directory = source.parent
+    helper, connection = (directory / name for name in ("pi-radiance-launch-helper", "pi_radiance_connection.py"))
+    raw = pi_environment_value(environment, "QWEN_PI_BUILD_PROFILE_FILES")
+    recorded = json.loads(raw) if raw else None
+    profile = [source, helper, connection]
+    staged_link = None
+    managed_connector = None
+    staged = pi_environment_value(environment, "QWEN_PI_STAGED_ROOT")
+    if staged:
+        runtime = Path(staged)
+        client = Path(pi_environment_value(environment, "COHERENCE_PI_CLIENT_ROOT") or "")
+        if not runtime.is_absolute() or not client.is_absolute() or runtime.resolve(strict=True) != runtime:
+            raise Refused("Pi's Radiance desktop installation paths are invalid")
+        staged_link = runtime / "bin/pi"
+        desktop = runtime / "install/desktop"
+        current = desktop / "current/profile.json"
+        if pin is None:
+            config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+            config, _ = owned_json(config_home / "qwen-r9700/pi-radiance/client.json", private=True)
+            if (not all(isinstance(config.get(key), str) for key in ("runtimeRoot", "clientRoot"))
+                    or Path(config["runtimeRoot"]).resolve(strict=True) != runtime
+                    or Path(config["clientRoot"]) != client):
+                raise Refused("Pi did not use the configured Radiance desktop installation")
+            if current.parent.resolve(strict=True).parent != desktop / "releases":
+                raise Refused("Pi did not use the selected Radiance desktop profile")
+        if pin is None and pi_environment_value(environment, "QWEN_PI_LATEST_LAUNCHER") != str(staged_link):
+            raise Refused("Pi did not use the selected Radiance desktop profile")
+        source_profile = Path(pin["profile"]) / "profile.json" if pin else current
+        installed_profile, _ = owned_json(source_profile, private=True)
+        if installed_profile.get("schema") != "coherence.pi.desktop-profile.v1":
+            raise Refused("Pi's installed desktop profile has an unknown format")
+        native = pi_environment_value(environment, "QWEN_PI_NATIVE_CONNECTION_SOCKET")
+        tail = [helper, connection,
+                *([directory / "pi_native_connection.py"] if native else []),
+                client.resolve(strict=True) / "scripts/pi_client_restart.py",
+                *(directory / name for name in ("pi-session-launch-model.mjs", "pi_runtime_preload.py",
+                                                 "pi-restart-preload.mjs"))]
+        profile = [source, current, *tail]
+        managed = [source, current, directory / "pi-qwen4-radiance", directory / "pi_model_backend.py",
+                   directory.parent / "integrations/pi/backend-lifecycle.json", *tail]
+        if pin and isinstance(recorded, list) and len(recorded) > 1 and recorded[1] == str(source_profile):
+            profile[1] = managed[1] = source_profile
+        if recorded == list(map(str, managed)):
+            profile = managed
+            managed_connector = str(directory / "pi-qwen4-radiance")
+    if recorded != list(map(str, profile)):
+        raise Refused("Pi's startup profile does not match the installed Radiance supervisor")
+    if pin:
+        profile[1] = source_profile
+    images = []
+    for file in profile:
+        metadata = file.lstat()
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                or metadata.st_mode & 0o022 or metadata.st_nlink != 1):
+            raise Refused("An installed Radiance supervisor component is unsafe")
+        images.append(file_identity(file))
+    details = dict(launcher_profile=images)
+    if staged_link is not None:
+        details["staged_launcher"] = str(staged_link)
+    if managed_connector is not None:
+        details["managed_connector"] = managed_connector
+    return details
+
+
+def pi_native_client_lease(pid, state):
+    path = state / "clients.lock"
+    descriptor = f"/proc/{pid}/fd/8"
+    metadata = path.lstat()
+    opened = os.stat(descriptor)
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_nlink != 1
+            or os.readlink(descriptor) != str(path)
+            or (metadata.st_dev, metadata.st_ino) != (opened.st_dev, opened.st_ino)):
+        return False
+    identity = (os.major(metadata.st_dev), os.minor(metadata.st_dev), metadata.st_ino)
+    for line in read_limited(f"/proc/{pid}/fdinfo/8", 4096).decode("ascii").splitlines():
+        fields = line.split()
+        if len(fields) == 9 and fields[0] == "lock:" and fields[2:5] == ["FLOCK", "ADVISORY", "READ"] and fields[7:] == ["0", "EOF"]:
+            major, minor, inode = fields[6].split(":")
+            if (int(major, 16), int(minor, 16), int(inode)) == identity:
+                return True
+    return False
+
+
+def pi_native_connection(saved, connector, pids):
+    """Recognize the ready native backend's SSH hold and stdin reader."""
+    if not pids:
+        return None
+    error = "Pi has active tool/background jobs or its managed backend connection is not ready"
+    if not connector or len(pids) != 1:
+        raise Refused(error)
+    pid, = pids
+    try:
+        helper = process(pid)
+        arguments = helper["arguments"]
+        native_args = arguments[2:]
+        if (helper["parent"] != saved["pid"]
+                or any(helper[key] != saved[key] for key in ("group", "tty", "cwd"))
+                or helper["image"] != file_identity("/usr/bin/bash")
+                or arguments[1:2] != [connector]
+                or native_args[:3] != ["--backend-profile", "qwen4", "--backend-connection"]
+                or native_args[3:] not in [[], ["--reuse-existing"], ["--start-if-idle"]]
+                or file_identity(f"/proc/{pid}/fd/255") != file_identity(connector)):
+            raise Refused(error)
+
+        runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+        state = runtime / f"pi-qwen4-radiance-{os.getuid()}"
+        owned_directory(runtime)
+        owned_directory(state)
+        if state.lstat().st_mode & 0o077 or not pi_native_client_lease(pid, state):
+            raise Refused(error)
+        socket = state / "ssh"
+        metadata = socket.lstat()
+        if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+            raise Refused(error)
+        hold_args = ["-S", str(socket), "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+                     "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
+        if native_args[3:] == ["--start-if-idle"]:
+            hold_args += ["-o", "StrictHostKeyChecking=yes"]
+        hold_args += ["-o", "ProxyCommand=false", "ai", "cat"]
+        members = children(pid)
+        if len(members) != 2:
+            raise Refused(error)
+        descendants = [process(child) for child in members]
+        bash, ssh = helper["image"], file_identity("/usr/bin/ssh")
+        hold = next((child for child in descendants if child["image"] == ssh
+                     and child["arguments"][1:] == hold_args), None)
+        reader = next((child for child in descendants if child["image"] == bash
+                       and child["arguments"] == arguments), None)
+        if (hold is None or reader is None
+                or any(child["parent"] != pid or children(child["pid"])
+                       or any(child[key] != helper[key] for key in ("group", "tty", "cwd"))
+                       for child in descendants)):
+            raise Refused(error)
+        input_socket = os.readlink(f"/proc/{pid}/fd/0")
+        if (not input_socket.startswith("socket:[")
+                or os.readlink(f"/proc/{reader['pid']}/fd/0") != input_socket
+                or any(not os.readlink(f"/proc/{hold['pid']}/fd/{fd}").startswith("pipe:[") for fd in (0, 1))
+                or set(children(saved["pid"])) != set(pids) or set(children(pid)) != set(members)
+                or not all(same_process(child) for child in [helper, *descendants])):
+            raise Refused(error)
+        return dict(process=helper, descendants=sorted(descendants, key=lambda child: child["pid"]))
+    except (OSError, ValueError) as cause:
+        raise Refused(error) from cause
+
+
+def pi_python_connection(saved, launcher, executable, remote, port, *, require_idle, pin=None):
     arguments = launcher["arguments"]
     if (launcher["image"] != file_identity("/usr/bin/python3") or len(arguments) < 2
             or not Path(arguments[1]).is_absolute() or Path(arguments[1]).resolve(strict=True) != Path(executable)):
         raise Refused("Pi's Python supervisor is not the installed Radiance launcher")
     environment = read_limited(f"/proc/{saved['pid']}/environ", 128 * 1024).split(b"\0")
-    profile_key = b"QWEN_PI_BUILD_PROFILE_FILES="
-    recorded = [json.loads(value.removeprefix(profile_key)) for value in environment if value.startswith(profile_key)]
-    directory = Path(executable).parent
-    profile = [executable, str(directory / "pi-radiance-launch-helper"), str(directory / "pi_radiance_connection.py")]
-    if recorded != [profile]:
-        raise Refused("Pi's startup profile does not match the installed Radiance supervisor")
-    images = []
-    for file in profile:
-        metadata = Path(file).lstat()
-        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
-                or metadata.st_mode & 0o022 or metadata.st_nlink != 1):
-            raise Refused("An installed Radiance supervisor component is unsafe")
-        images.append(file_identity(file))
+    details = pi_python_profile(executable, environment, **({"pin": pin} if pin else {}))
     path = pi_connection_path(environment)
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
     if path.name != "status.json" or path.parent.parent != runtime or not path.parent.name.startswith("qwen-radiance-connection."):
         raise Refused("Pi's backend receipt is not in the Radiance runtime directory")
     owned_directory(runtime)
-    record = pi_connection_receipt(path, launcher, port)
+    # Managed native backends can leave the separate Radiance tunnel offline
+    # for the lifetime of the process. Accept that state only without a worker.
+    record = pi_connection_receipt(path, launcher, port, settled_offline=True)
     lease = pi_port_lease(launcher, port)
     connection = dict(state_path=str(path), local_port=port, port_lease=lease)
     helpers = []
@@ -633,7 +790,8 @@ def pi_python_connection(saved, launcher, executable, remote, port, *, require_i
         pids = set(children(launcher["pid"]))
         siblings = pids - {saved["pid"]}
         if (saved["pid"] not in pids or record["state"] == "checking" or len(siblings) > 1
-                or (record["state"] == "ready" and not siblings)):
+                or (record["state"] == "ready" and not siblings)
+                or (record["state"] == "offline" and siblings)):
             raise Refused("Pi's Radiance supervisor is busy or has unrelated jobs; retry when it is idle")
         for pid in siblings:
             tunnel = process(pid)
@@ -652,10 +810,236 @@ def pi_python_connection(saved, launcher, executable, remote, port, *, require_i
             helpers.append(tunnel)
         if set(children(launcher["pid"])) != pids:
             raise Refused("Pi's Radiance supervisor jobs changed during inspection")
-    return dict(launcher_profile=images, connection=connection), helpers
+    return dict(details, connection=connection), helpers
 
 
-def pi_plan(saved, *, require_idle=True):
+PI_PACKAGE = "@earendil-works/pi-coding-agent"
+PI_ENTRY_LAYOUTS = {"dist/cli.js", "dist/bundle/cli.js"}
+
+
+def pi_process_build(saved):
+    """Read the startup record belonging to the exact live process."""
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    if not runtime.is_absolute():
+        raise Refused("Pi's startup receipt directory is not absolute")
+    directory = runtime / "pi/processes"
+    for parent in (runtime, directory.parent, directory):
+        owned_directory(parent)
+        if parent.lstat().st_mode & 0o077:
+            raise Refused("Pi's startup receipt directory is not private")
+    path = directory / f"{saved['pid']}-{saved['start']}.json"
+    try:
+        record, _ = owned_json(path, private=True)
+    except FileNotFoundError as error:
+        raise Refused("Pi has no startup receipt for its runtime and extensions") from error
+    if (record.get("schema") != "coherence.pi.process-build.v1" or record.get("package") != PI_PACKAGE
+            or record.get("uid") != os.getuid() or record.get("pid") != saved["pid"]
+            or record.get("start_ticks") != str(saved["start"]) or not isinstance(record.get("running"), dict)):
+        raise Refused("Pi's startup receipt does not identify this process")
+    return record
+
+
+def pi_is_fingerprint(value):
+    return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
+def pi_build_fingerprints(row):
+    values = [row.get(key) for key in ("sdk_fingerprint", "extensions_fingerprint")]
+    if not all(map(pi_is_fingerprint, values)):
+        raise Refused("Pi's startup receipt is missing runtime or extension fingerprints")
+    return values
+
+
+def pi_desktop_selection(record, environment):
+    """Bind the post-restart roots, not a hash containing old release paths."""
+    staged = pi_environment_value(environment, "QWEN_PI_STAGED_ROOT")
+    if not staged:
+        return None
+    runtime = Path(staged)
+    if not runtime.is_absolute() or runtime.resolve(strict=True) != runtime:
+        raise Refused("Pi's desktop runtime path is invalid")
+    desktop = runtime / "install/desktop"
+    release = (desktop / "current").resolve(strict=True)
+    if release.parent != desktop / "releases":
+        raise Refused("Pi's selected desktop profile is invalid")
+    descriptor = release / "profile.json"
+    profile, _ = owned_json(descriptor, private=True)
+    if profile.get("schema") != "coherence.pi.desktop-profile.v1" or not isinstance(profile.get("files"), dict):
+        raise Refused("Pi's selected desktop profile has no file inventory")
+    roots = record["running"].get("extensions")
+    if (not isinstance(roots, list) or not 1 <= len(roots) <= 256
+            or any(not isinstance(name, str) or not Path(name).is_absolute() or ".." in Path(name).parts for name in roots)
+            or len(set(roots)) != len(roots)):
+        raise Refused("Pi has no bounded ordered extension selection")
+    selected, images = [], []
+    releases = desktop / "releases"
+    for name in roots:
+        path = Path(name)
+        if path.is_relative_to(releases):
+            relative = path.relative_to(releases)
+            if len(relative.parts) < 2 or not pi_is_fingerprint(relative.parts[0]):
+                raise Refused("Pi's extension has an invalid desktop release path")
+            member = Path(*relative.parts[1:])
+            if member.as_posix() not in profile["files"]:
+                raise Refused("Pi's selected profile is missing a required extension")
+            path = release / member
+        metadata = path.stat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o022:
+            raise Refused("Pi's selected extension is unsafe")
+        selected.append(str(path))
+        images.append(file_identity(path))
+    if len(set(selected)) != len(selected):
+        raise Refused("Pi's selected profile duplicates an extension")
+    return dict(profile=str(release), manifest=file_identity(descriptor), extensions=selected, files=images)
+
+
+def pi_restart_build(saved):
+    """Bind an explicit Pi update to the selected installed runtime."""
+    record = pi_process_build(saved)
+    latest, running = record.get("latest"), record["running"]
+    if not isinstance(latest, dict):
+        raise Refused("Pi has no installed runtime comparison")
+    now = time.time_ns() // 1_000_000
+    checked, captured = latest.get("checked_at_unix_ms"), record.get("captured_at_unix_ms")
+    if (type(checked) is not int or type(captured) is not int
+            or not now - 90_000 <= checked <= now + 5_000 or not 0 < captured <= checked + 1_000
+            or latest.get("status") not in {"current", "restart_required"}
+            or latest.get("patches_status") != "verified"):
+        raise Refused("Pi has no fresh, verified installed runtime and extension comparison")
+
+    environment = read_limited(f"/proc/{saved['pid']}/environ", 128 * 1024).split(b"\0")
+    prefix = b"QWEN_PI_LATEST_LAUNCHER="
+    links = [Path(os.fsdecode(value.removeprefix(prefix))) for value in environment if value.startswith(prefix)]
+    if len(links) != 1 or not links[0].is_absolute() or ".." in links[0].parts:
+        raise Refused("Pi did not identify its Radiance installation")
+    entry = links[0].resolve(strict=True)
+    metadata = entry.stat()
+    if (str(entry) != latest.get("entry_point") or not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.getuid() or metadata.st_mode & 0o022):
+        raise Refused("Pi's Radiance installation changed after publishing its receipt")
+    manifest = Path(latest["manifest_path"])
+    root = manifest.parent
+    if not entry.is_relative_to(root) or not manifest.is_absolute() or manifest.name != "coherence-build.json":
+        raise Refused("Pi's installed build manifest does not bind its CLI")
+    relative = entry.relative_to(root).as_posix()
+    running_entry = Path(record["entry_point"])
+    running_manifest = Path(record["package_manifest"])
+    if (relative not in PI_ENTRY_LAYOUTS or root.resolve(strict=True) != root
+            or not running_entry.is_absolute() or ".." in running_entry.parts
+            or running_manifest.name != "package.json"
+            or not running_entry.is_relative_to(running_manifest.parent)
+            or running_entry.relative_to(running_manifest.parent).as_posix() not in PI_ENTRY_LAYOUTS):
+        raise Refused("Pi's installed build manifest does not bind its CLI")
+    disk, _ = owned_json(manifest)
+    package_json, _ = owned_json(manifest.with_name("package.json"))
+    expected = pi_build_fingerprints(latest)
+    if (disk.get("schema") != "coherence.pi.installed-build.v1" or disk.get("package") != PI_PACKAGE
+            or disk.get("entry_point") != relative or disk.get("sdk_fingerprint") != expected[0]
+            or disk.get("patches_verified") is not True or package_json.get("name") != PI_PACKAGE
+            or not isinstance(disk.get("version"), str) or disk["version"] != package_json.get("version")
+            or not isinstance(package_json.get("bin"), dict) or package_json["bin"].get("pi") != relative):
+        raise Refused("Pi's installed package and verified build manifest disagree")
+    result = dict(entry=str(entry), latest=expected, running=pi_build_fingerprints(running),
+                  manifest=file_identity(manifest), running_entry=str(running_entry))
+    selection = pi_desktop_selection(record, environment)
+    if selection is not None:
+        result.update(desktop_selection=selection, running_extensions=running["extensions"],
+                      current=latest["status"] == "current")
+    return result
+
+
+def pi_retained_sdk(record, runtime, sdk_fingerprint):
+    entry = Path(record["entry_point"])
+    package = Path(record["package_manifest"])
+    root = package.parent
+    if (not entry.is_absolute() or ".." in entry.parts or package.name != "package.json"
+            or root.parts[-3:] != ("node_modules", "@earendil-works", "pi-coding-agent")
+            or not entry.is_relative_to(root) or not root.is_relative_to(runtime)):
+        raise Refused("Pi's original SDK was not in its managed Radiance installation")
+    relative = entry.relative_to(root).as_posix()
+    if relative not in PI_ENTRY_LAYOUTS:
+        raise Refused("Pi's startup receipt has an unsupported CLI layout")
+
+    def identify(candidate):
+        candidate_entry = candidate / relative
+        build = candidate / "coherence-build.json"
+        try:
+            if candidate_entry.resolve(strict=True) != candidate_entry:
+                return None
+            owned_directory(candidate)
+            manifest, _ = owned_json(build)
+            if (manifest.get("schema") != "coherence.pi.installed-build.v1"
+                    or manifest.get("package") != PI_PACKAGE or manifest.get("entry_point") != relative
+                    or manifest.get("patches_verified") is not True
+                    or manifest.get("sdk_fingerprint") != sdk_fingerprint):
+                return None
+            info = candidate_entry.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return None
+            return str(candidate_entry), file_identity(build)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    exact = identify(root)
+    if exact:
+        return exact
+    install = runtime / "install"
+    owned_directory(install)
+    # The installer retains replaced source SDKs as siblings of the version
+    # directory. Bound the search to that installation's immediate children.
+    archives = []
+    for index, path in enumerate(install.iterdir()):
+        if index >= 256:
+            raise Refused("Pi's retained SDK directory exceeds its safety limit")
+        if path.name.startswith(".pi-") and ".source." in path.name and not path.is_symlink():
+            archives.append(path)
+    for path in sorted(archives):
+        exact = identify(path / "node_modules" / PI_PACKAGE)
+        if exact:
+            return exact
+    raise Refused("Pi's original SDK build is no longer available; an exact tmux restore is impossible")
+
+
+def pi_restore_pin(saved):
+    record = pi_process_build(saved)
+    sdk, _ = pi_build_fingerprints(record["running"])
+    environment = read_limited(f"/proc/{saved['pid']}/environ", 128 * 1024).split(b"\0")
+    runtime = Path(pi_environment_value(environment, "QWEN_PI_STAGED_ROOT") or "")
+    if not runtime.is_absolute() or runtime.resolve(strict=True) != runtime:
+        raise Refused("Pi has no verified staged Radiance root for an exact tmux restore")
+    owned_directory(runtime)
+    releases = runtime / "install/desktop/releases"
+    owned_directory(releases)
+    extensions = record["running"].get("extensions")
+    if (not isinstance(extensions, list) or not 1 <= len(extensions) <= 128
+            or any(not isinstance(ext, str) or not Path(ext).is_absolute() or ".." in Path(ext).parts
+                   or len(ext) > 4096 or any(char in ext for char in "\r\n\0") for ext in extensions)
+            or len(set(extensions)) != len(extensions)):
+        raise Refused("Pi's startup receipt has no verified ordered extension list")
+    managed = {Path(ext).relative_to(releases).parts[0] for ext in extensions if Path(ext).is_relative_to(releases)}
+    if len(managed) != 1 or not pi_is_fingerprint(next(iter(managed))):
+        raise Refused("Pi's startup receipt does not identify one retained desktop profile")
+    profile = releases / managed.pop()
+    owned_directory(profile)
+    descriptor = profile / "profile.json"
+    installed, _ = owned_json(descriptor, private=True)
+    if installed.get("schema") != "coherence.pi.desktop-profile.v1":
+        raise Refused("Pi's retained desktop profile has an unknown format")
+    entry, manifest = pi_retained_sdk(record, runtime, sdk)
+    return dict(profile=str(profile), profile_manifest=file_identity(descriptor),
+                entry=entry, sdk_manifest=manifest, sdk=sdk, extensions=extensions,
+                extension_files=[file_identity(path) for path in extensions])
+
+
+def pi_pin_arguments(pin):
+    options = ["--pinned-client-profile", pin["profile"], "--pinned-pi-entry", pin["entry"],
+               "--pinned-sdk-fingerprint", pin["sdk"]]
+    for extension in pin["extensions"]:
+        options.extend(("--pinned-extension", extension))
+    return options
+
+
+def pi_plan(saved, *, require_idle=True, verify_build=None, preserve_build=False):
     launcher = process(saved["parent"])
     arguments = launcher["arguments"]
     python_launcher = kind(launcher).startswith("python3")
@@ -675,9 +1059,15 @@ def pi_plan(saved, *, require_idle=True):
     helpers, connection, descendants = [], None, []
     remote = next((value for option, value in zip(arguments, arguments[1:]) if option == "--remote"), "lewis@ai")
     python_details = {}
+    source_is_pinned = python_launcher and "--pinned-client-profile" in arguments[2:]
+    source_pin = pi_restore_pin(saved) if preserve_build or source_is_pinned else None
+    pin = source_pin if preserve_build else None
     if python_launcher:
         python_details, helpers = pi_python_connection(saved, launcher, executable, remote, activity["port"],
-                                                        require_idle=require_idle)
+                                                        require_idle=require_idle,
+                                                        **({"pin": source_pin} if source_pin else {}))
+    elif pin:
+        raise Refused("Pi requires the managed Radiance supervisor for an exact tmux restore")
     for pid in children(launcher["pid"]) if require_idle and not python_launcher else []:
         if pid == saved["pid"]:
             continue
@@ -696,14 +1086,33 @@ def pi_plan(saved, *, require_idle=True):
                 or children(pid)):
             raise Refused("The Pi launcher has unrelated background jobs; only its verified SSH tunnel may be restarted")
         helpers.append(helper)
-    if require_idle and (len(helpers) > 1 or children(saved["pid"])):
+    if require_idle and len(helpers) > 1:
         raise Refused("Pi has active tool/background jobs; wait for it to become idle before restarting")
-    entry = str((Path.home() / ".local/bin/pi").resolve(strict=True))
+    native = pi_native_connection(saved, python_details.get("managed_connector"), children(saved["pid"])) if require_idle else None
+    staged_launcher = python_details.get("staged_launcher")
+    if verify_build is None:
+        verify_build = staged_launcher is not None
+    build = pi_restart_build(saved) if verify_build and not pin else None
+    link = Path(staged_launcher) if staged_launcher else Path.home() / ".local/bin/pi"
+    entry = (pin or build)["entry"] if pin or build else str(link.resolve(strict=True))
+    options = pi_options(arguments[2:])
+    if pin:
+        if "--local-port" not in options:
+            options.extend(("--local-port", str(port)))
+        options.extend(pi_pin_arguments(pin))
     result = dict(kind="pi", process=saved, launcher=launcher, helpers=helpers, cwd=saved["cwd"],
-                  argv=agent_resume_argv("pi", session["session_file"], pi_options(arguments[2:]), executable=executable),
+                  argv=agent_resume_argv("pi", session["session_file"], options, executable=executable),
                   installed=file_identity(latest_binary("node")), launcher_image=file_identity(script) if script else launcher["image"],
                   installed_launcher=file_identity(executable), entry_point=entry, installed_entry=file_identity(entry),
                   **session, **python_details)
+    if build is not None:
+        result["pi_build"] = build
+    if source_is_pinned and not preserve_build:
+        result["pi_update_from_pin"] = True
+    if pin is not None:
+        result["pi_restore_pin"] = pin
+    if native is not None:
+        result["native_connection"] = native
     if connection is not None:
         result.update(connection=connection, connection_descendants=descendants)
     if not same_process(saved) or not same_process(launcher):

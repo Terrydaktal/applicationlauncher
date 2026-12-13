@@ -250,13 +250,15 @@ def latest_binary(name):
     return executable
 
 
-def program_plan(saved, executable=None):
+def program_plan(saved, executable=None, *, verify_pi_build=False, preserve_pi_build=False):
     name = kind(saved)
     if not os.path.isdir(saved["cwd"]):
         raise Refused("The program working directory is unavailable")
     if name == "pi":
         try:
-            return pi_plan(saved)
+            if preserve_pi_build:
+                return pi_plan(saved, preserve_build=True)
+            return pi_plan(saved, verify_build=True) if verify_pi_build else pi_plan(saved)
         except (OSError, ValueError, KeyError) as error:
             raise Refused(PI_SESSION_ERROR + f"; required launcher/activity metadata is invalid or inaccessible ({type(error).__name__})") from error
     if name == "agy":
@@ -740,7 +742,7 @@ def snapshot_agents(requests):
             elif expected == "agy":
                 agent = dict(kind=expected, id=agy_session(saved)["session_id"])
             elif expected == "pi":
-                plan = pi_plan(saved, require_idle=False)
+                plan = pi_plan(saved, require_idle=False, verify_build=False)
                 agent = dict(kind=expected, id=plan["session_id"], file=plan["session_file"],
                              options=plan["argv"][1:-2])
             else:
