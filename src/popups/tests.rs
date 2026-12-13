@@ -2859,7 +2859,7 @@ fn update_link_is_absent_for_current_unknown_and_unsupported_processes() {
 
 #[test]
 fn native_info_update_link_opens_a_cancellable_scope_dialog_and_emits_scoped_update_events() {
-    for choice in ["Cancel", "Escape", "This window", "All outdated windows"] {
+    for choice in ["Cancel", "Escape", "Update this window", "Review all outdated"] {
         let ctx = egui::Context::default();
         ctx.set_embed_viewports(false);
         let popup = egui::ViewportId::from_hash_of("native-info-update-fixture");
@@ -2959,12 +2959,13 @@ fn native_info_update_link_opens_a_cancellable_scope_dialog_and_emits_scoped_upd
         } else {
             match receiver.try_recv().unwrap() {
                 PopupEvent::UpdateTerminalWindow { window, info } => {
-                    assert_eq!(choice, "This window");
+                    assert_eq!(choice, "Update this window");
                     assert_eq!(window, "exact-kwin-window-id");
                     assert_eq!(info, popup);
                 }
-                PopupEvent::UpdateTerminalWindows { window: None } => {
-                    assert_eq!(choice, "All outdated windows")
+                PopupEvent::UpdateTerminalWindows { info } => {
+                    assert_eq!(choice, "Review all outdated");
+                    assert_eq!(info, popup);
                 }
                 other => panic!("unexpected update scope: {other:?}"),
             }

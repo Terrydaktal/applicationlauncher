@@ -165,39 +165,59 @@ pub(super) fn show(
     }
     let window = ctx.data(|data| data.get_temp::<String>(id))?;
     let response = egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - 48.0).clamp(1.0, 460.0));
-        ui.heading("Update xfce4-terminal?");
-        ui.add_space(8.0);
-        ui.label("Use the latest installed build for just this window or all outdated xfce4-terminal windows?");
-        ui.label("Each terminal is updated in place, keeping its screen position and size. tmux tabs reattach to their existing sessions; the tmux server and its applications keep running. In non-tmux tabs, supported applications are restarted in the same working directory.");
-        let status_location = if popup_id == egui::ViewportId::ROOT { "the launcher" } else { "Show Info" };
-        ui.small(format!("This window starts after safety checks, without another launcher confirmation; progress and errors stay in {status_location}. All outdated windows opens a preview for review. Up-to-date windows are left alone."));
-        ui.small("Non-tmux programs restart; scrollback and unsaved terminal state may be lost. The terminal may request its own confirmation.");
+        ui.set_width((ctx.content_rect().width() - 48.0).clamp(1.0, 450.0));
+        ui.heading("Update Xfce Terminal?");
+        ui.label("Use the latest installed build without moving or resizing the window.");
         ui.add_space(12.0);
+        ui.label(egui::RichText::new("tmux tabs reconnect; their sessions stay running.").strong());
+        ui.label("Outside tmux, supported programs restart in the same folder.");
+        ui.add_space(6.0);
+        let warning = ui.visuals().warn_fg_color;
+        egui::Frame::new()
+            .fill(warning.gamma_multiply(0.10))
+            .corner_radius(4)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.colored_label(
+                    warning,
+                    "Scrollback and unsaved shell state may be lost outside tmux.",
+                );
+            });
+        ui.add_space(10.0);
+        ui.weak("Review opens a preview. Updating this window starts after safety checks.");
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             let cancel = ui.button("Cancel");
-            let this = ui.button("This window");
-            let all = ui.button("All outdated windows");
+            let this = ui.button("Update this window");
+            let all = ui.button("Review all outdated");
             let focused = ctx.memory(|memory| memory.focused());
-            if ![cancel.id, this.id, all.id].iter().any(|id| focused == Some(*id)) {
+            if ![cancel.id, this.id, all.id]
+                .iter()
+                .any(|id| focused == Some(*id))
+            {
                 cancel.request_focus();
             }
             if cancel.clicked() {
                 Some(None)
             } else if this.clicked() {
-                Some(Some(PopupEvent::UpdateTerminalWindow { window, info: popup_id }))
+                Some(Some(PopupEvent::UpdateTerminalWindow {
+                    window,
+                    info: popup_id,
+                }))
             } else if all.clicked() {
-                Some(Some(PopupEvent::UpdateTerminalWindows { window: None }))
+                Some(Some(PopupEvent::UpdateTerminalWindows { info: popup_id }))
             } else {
                 None
             }
-        }).inner
+        })
+        .inner
     });
-    if response.should_close() || response.inner.is_some() {
+    let dismissed = response.should_close();
+    if dismissed || response.inner.is_some() {
         ctx.data_mut(|data| data.remove::<String>(id));
         ctx.request_repaint();
     }
-    if response.should_close() {
+    if dismissed {
         None
     } else {
         response.inner.flatten()
@@ -214,13 +234,20 @@ mod tests {
         window: Option<&str>,
         events: Vec<egui::Event>,
     ) -> (egui::FullOutput, Option<PopupEvent>) {
+        frame_at_size(ctx, popup, window, events, egui::vec2(1200.0, 800.0))
+    }
+
+    fn frame_at_size(
+        ctx: &egui::Context,
+        popup: egui::ViewportId,
+        window: Option<&str>,
+        events: Vec<egui::Event>,
+        size: egui::Vec2,
+    ) -> (egui::FullOutput, Option<PopupEvent>) {
         let mut event = None;
         let output = ctx.run(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 800.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 events,
                 ..Default::default()
             },
@@ -289,23 +316,46 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for expected in [
-            "updated in place",
-            "screen position and size",
-            "tmux tabs reattach",
-            "tmux server and its applications keep running",
-            "non-tmux tabs",
-            "restarted in the same working directory",
-            "without another launcher confirmation",
-            "All outdated windows opens a preview for review",
+            "without moving or resizing",
+            "tmux tabs reconnect; their sessions stay running",
+            "supported programs restart in the same folder",
+            "Scrollback and unsaved shell state may be lost outside tmux",
+            "Review opens a preview",
+            "after safety checks",
         ] {
             assert!(text.contains(expected), "missing {expected}");
         }
     }
 
     #[test]
+    fn terminal_update_warning_and_choices_fit_in_a_narrow_info_window() {
+        let ctx = egui::Context::default();
+        let popup = egui::ViewportId::from_hash_of("narrow-info-fixture");
+        let size = egui::vec2(340.0, 300.0);
+        frame_at_size(&ctx, popup, Some("fixture-only-no-IPC"), vec![], size);
+        for _ in 0..2 {
+            frame_at_size(&ctx, popup, None, vec![], size);
+        }
+        let (output, event) = frame_at_size(&ctx, popup, None, vec![], size);
+        assert!(event.is_none());
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        for label in [
+            "Scrollback and unsaved shell state may be lost outside tmux.",
+            "Cancel",
+            "Update this window",
+            "Review all outdated",
+        ] {
+            assert!(
+                bounds.contains(button(&output, label)),
+                "offscreen: {label}"
+            );
+        }
+    }
+
+    #[test]
     fn update_scope_choices_only_emit_a_scoped_request_after_an_explicit_choice() {
         for scale in [1.0, 2.0] {
-            for label in ["This window", "All outdated windows"] {
+            for label in ["Update this window", "Review all outdated"] {
                 let ctx = egui::Context::default();
                 ctx.set_pixels_per_point(scale);
                 let popup = egui::ViewportId::from_hash_of("fixture-info-only");
@@ -319,14 +369,16 @@ mod tests {
                 assert!(frame(&ctx, popup, None, vec![]).1.is_none());
                 let (_, event) = frame(&ctx, popup, None, click(pos));
                 match (label, event) {
-                    ("This window", Some(PopupEvent::UpdateTerminalWindow { window, info })) => {
+                    (
+                        "Update this window",
+                        Some(PopupEvent::UpdateTerminalWindow { window, info }),
+                    ) => {
                         assert_eq!(window, "fixture-original-window");
                         assert_eq!(info, popup);
                     }
-                    (
-                        "All outdated windows",
-                        Some(PopupEvent::UpdateTerminalWindows { window: None }),
-                    ) => {}
+                    ("Review all outdated", Some(PopupEvent::UpdateTerminalWindows { info })) => {
+                        assert_eq!(info, popup)
+                    }
                     _ => panic!("choosing a scope must emit its exact direct or reviewed request"),
                 }
                 assert!(frame(&ctx, popup, None, click(pos)).1.is_none());
@@ -376,10 +428,15 @@ mod tests {
         let (output, event) = frame(&ctx, second, None, vec![]);
         assert!(event.is_none());
         assert!(!output.shapes.iter().any(|shape| matches!(
-            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "This window"
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Update this window"
         )));
         let output = settled(&ctx, first);
-        let (_, event) = frame(&ctx, first, None, click(button(&output, "This window")));
+        let (_, event) = frame(
+            &ctx,
+            first,
+            None,
+            click(button(&output, "Update this window")),
+        );
         assert!(
             matches!(event, Some(PopupEvent::UpdateTerminalWindow { window, info }) if window == "first-window" && info == first)
         );

@@ -2071,6 +2071,30 @@ fn window_info_height_fits_loading_and_loaded_content_but_not_later_updates() {
 }
 
 #[test]
+fn info_only_root_sends_title_commands_only_when_the_title_changes() {
+    let mut popups = InfoPopups::default();
+    popups.open_in_root(window("terminal")).unwrap();
+    let popup = &mut popups.items[0];
+    let ctx = egui::Context::default();
+    for (title, expected) in [
+        ("Window Info: Terminal", true),
+        ("Window Info: Terminal", false),
+        ("Window Info: Renamed", true),
+        ("Window Info: Renamed", false),
+    ] {
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            popup.update_root_title(ctx, title)
+        });
+        assert_eq!(
+            output.viewport_output[&egui::ViewportId::ROOT].commands.iter().any(
+                |command| matches!(command, egui::ViewportCommand::Title(value) if value == title)
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
 fn info_only_root_is_reused_and_can_move_to_a_child_when_opening_the_launcher() {
     let mut popups = InfoPopups::default();
     assert_eq!(

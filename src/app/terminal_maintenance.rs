@@ -8,8 +8,6 @@ use super::App;
 use crate::models::{InfoUpdateTarget, TerminalMaintenanceState, WindowInfo};
 use crate::settings::{ConfirmationResponse, destructive_action_confirmation};
 
-const POPUP_ID: &str = "terminal_maintenance_popup";
-
 pub(super) fn window_update_target(window: &WindowInfo) -> Option<InfoUpdateTarget> {
     (!window.id.is_empty()
         && window.pid.is_some_and(|pid| pid > 1)
@@ -34,6 +32,7 @@ fn reset_request(state: &mut TerminalMaintenanceState, window: Option<String>) {
     state.update_window_on_ready = window.is_some();
     state.scope_window = window;
     state.info_viewport = None;
+    state.review_viewport = None;
     state.report = None;
     state.selected.clear();
     state.error = None;
@@ -41,14 +40,48 @@ fn reset_request(state: &mut TerminalMaintenanceState, window: Option<String>) {
     state.confirming_update = false;
 }
 
-pub(super) fn open(shared: &Arc<Mutex<TerminalMaintenanceState>>, window: Option<String>) {
-    if let Ok(mut state) = shared.lock() {
+#[derive(Clone)]
+struct InlineReview {
+    shared: Arc<Mutex<TerminalMaintenanceState>>,
+    error: Option<String>,
+}
+
+fn review_id(viewport: egui::ViewportId) -> egui::Id {
+    viewport.0.with("terminal-maintenance-review")
+}
+
+pub(super) fn open_review(
+    shared: &Arc<Mutex<TerminalMaintenanceState>>,
+    ctx: &egui::Context,
+    viewport: egui::ViewportId,
+) {
+    let result = (|| {
+        let mut state = shared
+            .lock()
+            .map_err(|_| "Terminal update state is unavailable")?;
+        if running(&state) && state.scope_window.is_some() {
+            return Err(
+                "A single-window update is already in progress. Wait for it before opening the bulk preview.",
+            );
+        }
         if !running(&state) {
-            reset_request(&mut state, window);
+            reset_request(&mut state, None);
         }
         state.open = true;
-        state.focus_requested = true;
-    }
+        state.review_viewport = Some(viewport);
+        Ok(())
+    })();
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            review_id(viewport),
+            InlineReview {
+                shared: shared.clone(),
+                error: result.err().map(str::to_owned),
+            },
+        )
+    });
+    ctx.request_repaint_of(viewport);
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
 }
 
 pub(super) fn open_direct(
@@ -64,13 +97,12 @@ pub(super) fn open_direct(
     }
     reset_request(&mut state, Some(window));
     state.open = true;
-    state.focus_requested = false;
     state.info_viewport = Some(info);
     Ok(())
 }
 
 fn review_popup_required(state: &TerminalMaintenanceState) -> bool {
-    state.open && state.info_viewport.is_none()
+    state.open && state.review_viewport.is_some()
 }
 
 impl App {
@@ -82,6 +114,7 @@ impl App {
 
     pub(super) fn show_terminal_maintenance(&self, ctx: &egui::Context) {
         if !self.terminal_maintenance_is_open() {
+            show_inline_review(ctx, egui::ViewportId::ROOT);
             return;
         }
         let action = self.terminal_maintenance.lock().ok().and_then(|state| {
@@ -106,65 +139,68 @@ impl App {
         if let Some(action) = action {
             request(self.terminal_maintenance.clone(), ctx.clone(), action);
         }
-        if !self
-            .terminal_maintenance
-            .lock()
-            .is_ok_and(|state| review_popup_required(&state))
-        {
-            return;
-        }
-        let shared = self.terminal_maintenance.clone();
-        ctx.show_viewport_deferred(
-            egui::ViewportId::from_hash_of(POPUP_ID),
-            crate::icon::viewport(egui::ViewportId::from_hash_of(POPUP_ID))
-                .with_title("Update Terminal Windows")
-                .with_inner_size([820.0, 620.0])
-                .with_min_inner_size([560.0, 380.0])
-                .with_resizable(true)
-                .with_always_on_top(),
-            move |ctx, _| {
-                let modal_open = ctx.memory(|memory| memory.top_modal_layer().is_some());
-                if ctx.input(|input| {
-                    input.viewport().close_requested()
-                        || (!modal_open && input.key_pressed(egui::Key::Escape))
-                }) {
-                    close_popup(&shared, ctx);
-                    return;
-                }
-                let mut action = None;
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().inner_margin(12))
-                    .show(ctx, |ui| {
-                        if let Ok(mut state) = shared.lock() {
-                            if std::mem::take(&mut state.focus_requested) {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                            }
-                            action = panel(ui, &mut state);
-                        }
-                    });
-                if let Some(action) = action {
-                    if matches!(action, Action::Close) {
-                        close_popup(&shared, ctx);
-                    } else {
-                        request(shared.clone(), ctx.clone(), action);
-                    }
-                }
-            },
-        );
+        show_inline_review(ctx, egui::ViewportId::ROOT);
     }
 }
 
-fn close_popup(shared: &Arc<Mutex<TerminalMaintenanceState>>, ctx: &egui::Context) {
-    if let Ok(mut state) = shared.lock() {
+pub(super) fn close_review(ctx: &egui::Context, viewport: egui::ViewportId) {
+    let id = review_id(viewport);
+    let review = ctx.data_mut(|data| {
+        let review = data.get_temp::<InlineReview>(id);
+        data.remove::<InlineReview>(id);
+        review
+    });
+    if let Some(review) = review
+        && let Ok(mut state) = review.shared.lock()
+        && state.review_viewport == Some(viewport)
+    {
         state.open = false;
+        state.review_viewport = None;
         state.update_window_on_ready = false;
         state.confirmed = false;
         state.confirming_update = false;
     }
-    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
+pub(crate) fn show_inline_review(ctx: &egui::Context, viewport: egui::ViewportId) {
+    let id = review_id(viewport);
+    let Some(review) = ctx.data(|data| data.get_temp::<InlineReview>(id)) else {
+        return;
+    };
+    if let Some(error) = review.error {
+        let response = egui::Modal::new(id).show(ctx, |ui| {
+            ui.heading("Update Terminal Windows");
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+            ui.button("Close").clicked()
+        });
+        if response.inner || response.should_close() {
+            close_review(ctx, viewport);
+        }
+        return;
+    }
+    let (response, was_confirming) = {
+        let Ok(mut state) = review.shared.lock() else {
+            return;
+        };
+        if !review_popup_required(&state) || state.review_viewport != Some(viewport) {
+            return;
+        }
+        let was_confirming = state.confirming_update;
+        let response = egui::Modal::new(id).show(ctx, |ui| {
+            let space = ctx.content_rect().size() - egui::vec2(48.0, 48.0);
+            ui.set_width(space.x.clamp(1.0, 820.0));
+            ui.set_max_height(space.y.max(1.0));
+            panel(ui, &mut state)
+        });
+        (response, was_confirming)
+    };
+    match response.inner {
+        Some(Action::Close) => close_review(ctx, viewport),
+        Some(action) => request(review.shared, ctx.clone(), action),
+        None if !was_confirming && response.should_close() => close_review(ctx, viewport),
+        None => {}
+    }
 }
 
 enum Action {
@@ -236,6 +272,9 @@ fn panel(ui: &mut egui::Ui, state: &mut TerminalMaintenanceState) -> Option<Acti
         ui.colored_label(egui::Color32::LIGHT_RED, error);
     }
     if state.worker_running {
+        if state.report.is_none() {
+            ui.label("Preparing the terminal update preview...");
+        }
         ui.spinner();
     }
     let ready = state
@@ -484,7 +523,7 @@ mod tests {
         let info = egui::ViewportId::from_hash_of("direct-terminal-info-fixture");
         open_direct(&shared, "supported".into(), info).unwrap();
         let mut current = shared.lock().unwrap();
-        assert!(current.open && !current.focus_requested);
+        assert!(current.open);
         assert_eq!(current.info_viewport, Some(info));
         assert_eq!(current.scope_window.as_deref(), Some("supported"));
         assert!(!review_popup_required(&current));
@@ -529,7 +568,7 @@ mod tests {
                 assert!(!review_popup_required(&current));
             }
         }
-        open(&shared, None);
+        open_review(&shared, &egui::Context::default(), info);
         let current = shared.lock().unwrap();
         assert_eq!(current.info_viewport, None);
         assert!(review_popup_required(&current));
@@ -585,22 +624,73 @@ mod tests {
     }
 
     #[test]
-    fn opening_from_info_resets_consent_and_only_single_window_choices_start_automatically() {
-        for window in [Some("exact-window-id".to_string()), None] {
-            let shared = Arc::new(Mutex::new(state()));
-            {
-                let mut state = shared.lock().unwrap();
-                state.confirmed = true;
-                state.confirming_update = true;
-            }
-            open(&shared, window.clone());
-            let state = shared.lock().unwrap();
-            assert!(state.open && state.focus_requested);
-            assert_eq!(state.scope_window, window);
-            assert_eq!(state.update_window_on_ready, window.is_some());
-            assert!(state.report.is_none() && state.selected.is_empty());
-            assert!(!state.worker_running && !state.confirmed && !state.confirming_update);
+    fn bulk_review_stays_in_the_requesting_info_viewport_and_never_auto_starts() {
+        let ctx = egui::Context::default();
+        let info = egui::ViewportId::from_hash_of("info-origin");
+        let shared = Arc::new(Mutex::new(state()));
+        {
+            let mut state = shared.lock().unwrap();
+            state.confirmed = true;
+            state.confirming_update = true;
         }
+        open_review(&shared, &ctx, info);
+        {
+            let mut current = shared.lock().unwrap();
+            assert!(current.open);
+            assert_eq!(current.review_viewport, Some(info));
+            assert_eq!(current.scope_window, None);
+            assert!(current.report.is_none() && current.selected.is_empty());
+            assert!(!current.worker_running && !current.confirmed && !current.confirming_update);
+            current.report = state().report;
+            assert!(automatic_window_update(&mut current).unwrap().is_none());
+        }
+        let foreign = ctx.run(egui::RawInput::default(), |ctx| {
+            show_inline_review(ctx, egui::ViewportId::ROOT);
+        });
+        assert!(!foreign.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Update Terminal Windows")
+        }));
+        let render = || {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 750.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| show_inline_review(ctx, info),
+            )
+        };
+        render(); // Give the modal's area its initial sizing pass.
+        render();
+        let local = render();
+        button_center(&local, "Close");
+        assert_eq!(
+            local.viewport_output.len(),
+            1,
+            "a bulk preview must not spawn a window"
+        );
+        let closed = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| show_inline_review(ctx, info),
+        );
+        assert!(!shared.lock().unwrap().open);
+        assert!(
+            !closed.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Close))
+        );
     }
 
     #[test]
@@ -702,9 +792,16 @@ mod tests {
         running.scope_window = Some("original".into());
         running.update_window_on_ready = true;
         let shared = Arc::new(Mutex::new(running));
-        open(&shared, None);
+        let ctx = egui::Context::default();
+        open_review(&shared, &ctx, egui::ViewportId::ROOT);
         let state = shared.lock().unwrap();
-        assert!(state.open && state.focus_requested);
+        assert!(state.open && state.review_viewport.is_none());
+        assert!(
+            ctx.data(|data| data.get_temp::<InlineReview>(review_id(egui::ViewportId::ROOT)))
+                .unwrap()
+                .error
+                .is_some()
+        );
         assert_eq!(state.scope_window.as_deref(), Some("original"));
         assert!(state.update_window_on_ready);
         assert!(state.selected.contains("supported"));
@@ -786,12 +883,17 @@ mod tests {
 
     #[test]
     fn closing_the_preview_discards_acknowledgement_and_pending_confirmation() {
-        let mut state = state();
-        state.confirmed = true;
-        state.confirming_update = true;
-        state.update_window_on_ready = true;
-        let shared = Arc::new(Mutex::new(state));
-        close_popup(&shared, &egui::Context::default());
+        let ctx = egui::Context::default();
+        let viewport = egui::ViewportId::ROOT;
+        let shared = Arc::new(Mutex::new(state()));
+        open_review(&shared, &ctx, viewport);
+        {
+            let mut state = shared.lock().unwrap();
+            state.confirmed = true;
+            state.confirming_update = true;
+            state.update_window_on_ready = true;
+        }
+        close_review(&ctx, viewport);
         let state = shared.lock().unwrap();
         assert!(!state.open);
         assert!(!state.update_window_on_ready);
@@ -885,7 +987,8 @@ impl Drop for RequestGuard {
                 self.ctx.request_repaint_of(
                     state
                         .info_viewport
-                        .unwrap_or_else(|| egui::ViewportId::from_hash_of(POPUP_ID)),
+                        .or(state.review_viewport)
+                        .unwrap_or(egui::ViewportId::ROOT),
                 );
             }
             if state.info_viewport.is_some() {
@@ -947,14 +1050,14 @@ fn request(shared: Arc<Mutex<TerminalMaintenanceState>>, ctx: egui::Context, act
                     }
                     state.report = Some(report.clone());
                     let automatic = automatic_window_update(&mut state)?;
-                    (state.open, automatic, state.info_viewport)
+                    (state.open, automatic, state.info_viewport.or(state.review_viewport))
                 };
-                if open { ctx.request_repaint_of(info.unwrap_or_else(|| egui::ViewportId::from_hash_of(POPUP_ID))); }
+                if open { ctx.request_repaint_of(info.unwrap_or(egui::ViewportId::ROOT)); }
                 if let Some(Action::Start { id, selected }) = automatic {
                     report = client.start_terminal_upgrade(&id, &selected, true)?;
                     continue;
                 }
-                if !running || !open { break; }
+                if !running || (!open && report.phase == TerminalUpgradePhase::Preparing) { break; }
                 applicationlauncher::observe! { worker.set_state("polling-daemon-progress"); }
                 std::thread::sleep(Duration::from_millis(300));
                 report = client.terminal_upgrade_report(&report.operation_id)?;

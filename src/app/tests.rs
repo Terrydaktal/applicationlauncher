@@ -1114,8 +1114,8 @@ mod tests {
         };
         for (supported, choice) in [
             (false, "unsupported"),
-            (true, "This window"),
-            (true, "All outdated windows"),
+            (true, "Update this window"),
+            (true, "Review all outdated"),
             (true, "Cancel"),
             (true, "Escape"),
             (true, "Enter"),
@@ -1148,15 +1148,15 @@ mod tests {
                     dialog = output;
                 }
                 for label in [
-                    "Update xfce4-terminal?",
+                    "Update Xfce Terminal?",
                     "Cancel",
-                    "This window",
-                    "All outdated windows",
+                    "Update this window",
+                    "Review all outdated",
                 ] {
                     button(&dialog, label);
                 }
                 assert!(dialog.shapes.iter().any(|shape| matches!(&shape.shape,
-                    egui::Shape::Text(text) if text.galley.job.text.contains("progress and errors stay in the launcher"))));
+                    egui::Shape::Text(text) if text.galley.job.text.contains("Review opens a preview"))));
                 let events = match choice {
                     "Escape" | "Enter" => vec![egui::Event::Key {
                         key: if choice == "Escape" {
@@ -1174,14 +1174,13 @@ mod tests {
                 let (_, event, opened) = render(&ctx, &window, events);
                 assert!(!opened);
                 match (choice, event) {
-                    ("This window", Some(PopupEvent::UpdateTerminalWindow { window, info })) => {
+                    ("Update this window", Some(PopupEvent::UpdateTerminalWindow { window, info })) => {
                         assert_eq!(window, "test-window");
                         assert_eq!(info, egui::ViewportId::ROOT);
                     }
-                    (
-                        "All outdated windows",
-                        Some(PopupEvent::UpdateTerminalWindows { window: None }),
-                    ) => {}
+                    ("Review all outdated", Some(PopupEvent::UpdateTerminalWindows { info })) => {
+                        assert_eq!(info, egui::ViewportId::ROOT)
+                    }
                     ("Cancel" | "Escape" | "Enter", None) => {}
                     (_, event) => panic!("unexpected action for {choice}: {event:?}"),
                 }

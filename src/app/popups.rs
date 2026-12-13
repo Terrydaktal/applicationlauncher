@@ -41,11 +41,19 @@ struct InfoPopup {
     id: egui::ViewportId,
     focus_requested: Arc<AtomicBool>,
     target: InfoTarget,
+    root_title: Option<String>,
     initial_size: Option<[f32; 2]>,
     initial_size_ready: bool,
 }
 
 impl InfoPopup {
+    fn update_root_title(&mut self, ctx: &egui::Context, title: &str) {
+        if self.root_title.as_deref() != Some(title) {
+            self.root_title = Some(title.to_owned());
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.to_owned()));
+        }
+    }
+
     fn window_initial_size(
         &mut self,
         ctx: &egui::Context,
@@ -416,6 +424,7 @@ impl InfoPopups {
             id,
             focus_requested: Arc::new(AtomicBool::new(true)),
             target,
+            root_title: None,
             initial_size: None,
             initial_size_ready: false,
         });
@@ -623,6 +632,7 @@ impl App {
                     restore_launcher_focus = true;
                 }
                 PopupEvent::CloseInfo(id) => {
+                    super::terminal_maintenance::close_review(&self.repaint_ctx, id);
                     restore_launcher_focus |= self.info_popups.close(id);
                 }
                 PopupEvent::ProgramUpdated {
@@ -660,8 +670,12 @@ impl App {
                     );
                     self.repaint_ctx.request_repaint_of(info);
                 }
-                PopupEvent::UpdateTerminalWindows { window } => {
-                    super::terminal_maintenance::open(&self.terminal_maintenance, window);
+                PopupEvent::UpdateTerminalWindows { info } => {
+                    super::terminal_maintenance::open_review(
+                        &self.terminal_maintenance,
+                        &self.repaint_ctx,
+                        info,
+                    );
                 }
             }
         }
@@ -1198,7 +1212,7 @@ impl App {
                 ),
             };
             if popup.id == egui::ViewportId::ROOT && self.info_only_host.enabled {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(data.title.clone()));
+                popup.update_root_title(ctx, &data.title);
                 if previous_size.is_none() || previous_size != popup.initial_size {
                     popup.initial_size = Some(size);
                     ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_size.into()));

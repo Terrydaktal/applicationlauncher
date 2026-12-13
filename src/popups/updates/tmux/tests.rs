@@ -298,8 +298,8 @@ fn server_popup_only_offers_server_restart_and_requires_explicit_consent() {
         assert!(content.contains(expected), "missing {expected}: {content}");
     }
     for forbidden in [
-        "This window",
-        "All outdated windows",
+        "Update this window",
+        "Review all outdated",
         "Update Codex only",
         "Update Terminal Windows",
     ] {
@@ -658,7 +658,7 @@ fn native_info_server_link_opens_the_server_modal_without_terminal_update_events
     assert!(ctx.memory(|memory| memory.top_modal_layer().is_some()));
     let output = frame(vec![]);
     assert!(text(&output).contains(UPDATE));
-    assert!(!text(&output).contains("This window"));
+    assert!(!text(&output).contains("Update this window"));
     frame(vec![egui::Event::Key {
         key: egui::Key::Escape,
         physical_key: None,

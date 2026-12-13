@@ -28,7 +28,6 @@ fn auxiliary_window_branding_emits_distinct_stable_ids_and_the_shared_logo() {
     let cases = [
         ("launcher_settings_popup", "Launcher Settings"),
         ("launcher_history_popup", "Window History and Sessions"),
-        ("terminal_maintenance_popup", "Update Terminal Windows"),
     ];
     let mut identities = HashSet::new();
     for suffix in ["", " — title changed"] {
@@ -124,7 +123,6 @@ fn all_production_native_window_builders_use_shared_branding_with_existing_viewp
     // those services or duplicating App's large state as a test-only constructor.
     let app = include_str!("mod.rs");
     let popups = include_str!("popups.rs");
-    let terminal = include_str!("terminal_maintenance.rs");
     let main = include_str!("../main.rs");
     let info = include_str!("../popups.rs");
     let cases = [
@@ -145,11 +143,6 @@ fn all_production_native_window_builders_use_shared_branding_with_existing_viewp
                 "pub(crate) fn new(",
             ),
             "crate::icon::viewport(egui::ViewportId::from_hash_of(\"launcher_history_popup\"))",
-        ),
-        (
-            "terminal maintenance",
-            scope(terminal, "fn show_terminal_maintenance(", "fn close_popup("),
-            "crate::icon::viewport(egui::ViewportId::from_hash_of(POPUP_ID))",
         ),
         (
             "Show Info",
@@ -185,5 +178,4 @@ fn all_production_native_window_builders_use_shared_branding_with_existing_viewp
             "{name} constructs an unbranded native viewport"
         );
     }
-    assert!(terminal.contains("const POPUP_ID: &str = \"terminal_maintenance_popup\";"));
 }

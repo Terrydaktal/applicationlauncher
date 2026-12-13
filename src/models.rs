@@ -354,7 +354,7 @@ pub enum PopupEvent {
         info: eframe::egui::ViewportId,
     },
     UpdateTerminalWindows {
-        window: Option<String>,
+        info: eframe::egui::ViewportId,
     },
 }
 
@@ -373,12 +373,12 @@ pub struct SettingsWindowState {
 #[derive(Default)]
 pub struct TerminalMaintenanceState {
     pub open: bool,
-    pub focus_requested: bool,
     pub worker_running: bool,
     pub report: Option<applicationlauncher::tracker::TerminalUpgradeReport>,
     pub selected: HashSet<String>,
     pub scope_window: Option<String>,
     pub info_viewport: Option<eframe::egui::ViewportId>,
+    pub review_viewport: Option<eframe::egui::ViewportId>,
     pub update_window_on_ready: bool,
     pub confirmed: bool,
     pub confirming_update: bool,

@@ -746,6 +746,9 @@ pub(crate) fn render_info_popup_contents(
         let _ = event_sender.send(event);
         ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
     }
+    if popup_id != egui::ViewportId::ROOT {
+        crate::app::terminal_maintenance::show_inline_review(ui.ctx(), popup_id);
+    }
 }
 
 fn image_loader_filter_id(viewport: egui::ViewportId) -> egui::Id {
