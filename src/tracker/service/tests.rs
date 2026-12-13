@@ -527,6 +527,59 @@ impl LegacyTrackerFixture {
 }
 
 #[test]
+fn bulk_closure_notifications_do_not_stall_tracker_dispatch() {
+    const TEST: &str =
+        "tracker::service::tests::bulk_closure_notifications_do_not_stall_tracker_dispatch";
+    if std::env::var_os("APPLICATIONLAUNCHER_CLOSURE_TEST_BUS").is_none() {
+        assert!(
+            std::process::Command::new("dbus-run-session")
+                .arg("--")
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env("APPLICATIONLAUNCHER_CLOSURE_TEST_BUS", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let (runtime, _directory) = optimization_runtime();
+    let server = zbus::blocking::connection::Builder::session()
+        .unwrap()
+        .serve_at(crate::tracker::TRACKER_PATH, super::TrackerApi(runtime))
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = zbus::blocking::connection::Builder::session()
+        .unwrap()
+        .method_timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let tracker = zbus::blocking::Proxy::new(
+        &client,
+        server.unique_name().unwrap(),
+        crate::tracker::TRACKER_PATH,
+        "com.terrydaktal.ApplicationLauncher.Tracker1",
+    )
+    .unwrap();
+    let args = ("unknown-job", "window", 1234i32, true);
+    for _ in 0..256 {
+        tracker
+            .call_noreply("SetLifecycleWindowClosing", &args)
+            .unwrap();
+    }
+    let _: String = tracker
+        .call("GetStatus", &())
+        .expect("tracker stopped draining its input queue");
+    let error = tracker
+        .call::<_, _, ()>("SetLifecycleWindowClosing", &args)
+        .unwrap_err();
+    assert!(
+        matches!(error, zbus::Error::MethodError(name, ..) if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied")
+    );
+}
+
+#[test]
 #[ignore = "run only on a private dbus-run-session with APPLICATIONLAUNCHER_TEST_PRIVATE_BUS=1"]
 fn private_bus_incremental_feed_and_legacy_fallback_preserve_end_state() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -699,12 +752,13 @@ fn history_generation_tracks_manual_snapshot_creation_and_deletion() {
 
 #[test]
 fn terminal_maintenance_closures_do_not_pollute_history_or_leave_stale_specs() {
-    for use_snapshot in [false, true] {
+    for (use_snapshot, older_path) in [(false, true), (true, true), (false, false), (true, false)] {
         let (database, _directory) = super::super::database::test_database();
         let terminal = TrackedWindow {
             id: "terminal-being-restarted".into(),
             title: "fish - Terminal".into(),
             class: "xfce4-terminal".into(),
+            pid: 42,
             ..Default::default()
         };
         let unrelated = TrackedWindow {
@@ -729,8 +783,23 @@ fn terminal_maintenance_closures_do_not_pollute_history_or_leave_stale_specs() {
                     .map(|id| (id.clone(), RestoreSpec::default()))
                     .collect(),
                 windows,
-                terminal_upgrade_windows: HashSet::from([terminal.id.clone()]),
-                terminal_upgrade_closed: HashSet::from([terminal.id.clone()]),
+                terminal_upgrade_windows: older_path
+                    .then(|| terminal.id.clone())
+                    .into_iter()
+                    .collect(),
+                terminal_upgrade_closed: older_path
+                    .then(|| terminal.id.clone())
+                    .into_iter()
+                    .collect(),
+                lifecycle_window_closures: (!older_path)
+                    .then(|| {
+                        (
+                            terminal.id.clone(),
+                            (terminal.pid, Instant::now() + Duration::from_secs(30)),
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
                 // This test must never request recovery from the user's desktop.
                 checkpoint_guarded: true,
                 ..Default::default()
@@ -747,6 +816,7 @@ fn terminal_maintenance_closures_do_not_pollute_history_or_leave_stale_specs() {
         assert!(state.windows.is_empty());
         assert!(state.terminal_upgrade_windows.is_empty());
         assert!(state.terminal_upgrade_closed.is_empty());
+        assert!(state.lifecycle_window_closures.is_empty());
         assert!(state.restore_specs.is_empty());
         assert!(state.mass_disappearance.is_none());
         drop(state);

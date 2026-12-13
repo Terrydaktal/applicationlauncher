@@ -111,6 +111,23 @@ struct State {
     recovery_restore_operations: HashSet<String>,
     terminal_upgrade_windows: HashSet<String>,
     terminal_upgrade_closed: HashSet<String>,
+    lifecycle_window_closures: HashMap<String, (i32, Instant)>,
+}
+
+impl State {
+    fn is_update_closure(&self, id: &str) -> bool {
+        self.terminal_upgrade_windows.contains(id)
+            || self
+                .lifecycle_window_closures
+                .get(id)
+                .is_some_and(|(pid, expiry)| {
+                    *expiry > Instant::now()
+                        && self
+                            .windows
+                            .get(id)
+                            .is_some_and(|window| window.pid == *pid)
+                })
+    }
 }
 
 fn window_changes_since(state: &State, since: u64, run_id: &str) -> super::WindowChanges {
@@ -739,7 +756,8 @@ impl Runtime {
             return;
         }
         let now = Instant::now();
-        let intentional_restart = state.terminal_upgrade_windows.contains(id);
+        let intentional_restart = state.is_update_closure(id);
+        state.lifecycle_window_closures.remove(id);
         let removal_burst = state
             .removal_burst
             .take()
@@ -837,8 +855,7 @@ impl Runtime {
         let expected_removals = baseline_entries
             .iter()
             .filter(|(window, _)| {
-                state.terminal_upgrade_windows.contains(&window.id)
-                    && !buffer.contains_key(&window.id)
+                state.is_update_closure(&window.id) && !buffer.contains_key(&window.id)
             })
             .count();
         let mass_trigger = Self::begin_mass_disappearance_check(
@@ -848,7 +865,7 @@ impl Runtime {
         );
         state.removal_burst = None;
         for (id, window) in &state.windows {
-            if !buffer.contains_key(id) && !state.terminal_upgrade_windows.contains(id) {
+            if !buffer.contains_key(id) && !state.is_update_closure(id) {
                 closed.push(window.clone());
             }
         }
@@ -861,6 +878,9 @@ impl Runtime {
         state
             .terminal_upgrade_closed
             .retain(|id| live_ids.contains(id));
+        state
+            .lifecycle_window_closures
+            .retain(|id, (_, expiry)| live_ids.contains(id) && *expiry > Instant::now());
         state.initial_snapshot_received = true;
         let closed_restores = closed
             .iter()
@@ -1093,6 +1113,9 @@ fn reopen_history_entry(runtime: &Runtime, id: i64) -> Result<RestoreReport, Str
         .into_iter()
         .map(|window| window.id)
         .collect::<HashSet<_>>();
+    if baseline_ids.contains(&entry.window.id) {
+        return Err("That history entry's original window is still open".into());
+    }
     let claim = format!("history:{id}");
     runtime.claim_restore(claim.clone())?;
     let prepared = super::restore::prepare_restore_specs(
@@ -1380,6 +1403,7 @@ pub fn run_tracker_daemon() -> Result<(), String> {
             recovery_restore_operations: HashSet::new(),
             terminal_upgrade_windows: HashSet::new(),
             terminal_upgrade_closed: HashSet::new(),
+            lifecycle_window_closures: HashMap::new(),
         }),
         database: Mutex::new(database),
         terminal_upgrades: Mutex::new(super::terminal_upgrade::UpgradeRegistry::default()),

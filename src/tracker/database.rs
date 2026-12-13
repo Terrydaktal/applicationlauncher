@@ -85,6 +85,7 @@ impl TrackerDatabase {
             ));
         }
         migrate_snapshot_provenance(&mut connection)?;
+        migrate_unique_window_history(&mut connection)?;
         connection
             .execute(
                 "INSERT INTO meta(key,value) VALUES('schema_version',?1) ON CONFLICT(key) DO NOTHING",
@@ -258,7 +259,10 @@ impl TrackerDatabase {
         closed_at_ms: i64,
     ) -> Result<(), String> {
         self.connection.execute(
-            "INSERT INTO history(window_id,payload_json,restore_json,closed_at_ms) VALUES(?1,?2,?3,?4)",
+            "INSERT INTO history(window_id,payload_json,restore_json,closed_at_ms) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(window_id) DO UPDATE SET payload_json=excluded.payload_json,
+                restore_json=excluded.restore_json, closed_at_ms=excluded.closed_at_ms
+             WHERE excluded.closed_at_ms >= history.closed_at_ms",
             params![window.id, serde_json::to_string(window).unwrap(), serde_json::to_string(&restore).unwrap(), closed_at_ms],
         ).map_err(|err| err.to_string())?;
         self.connection
@@ -687,6 +691,32 @@ fn hourly_promotion_phase(connection: &Connection) -> Result<u8, String> {
     Ok(phase)
 }
 
+fn migrate_unique_window_history(connection: &mut Connection) -> Result<(), String> {
+    let installed = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='history_window_id_unique')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|err| err.to_string())?;
+    if installed {
+        return Ok(());
+    }
+    let tx = connection.transaction().map_err(|err| err.to_string())?;
+    tx.execute_batch(
+        "DELETE FROM history WHERE id IN (
+            SELECT id FROM (
+                SELECT id, row_number() OVER (
+                    PARTITION BY window_id ORDER BY closed_at_ms DESC, id DESC
+                ) AS occurrence FROM history
+            ) WHERE occurrence > 1
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS history_window_id_unique ON history(window_id);",
+    )
+    .map_err(|err| err.to_string())?;
+    tx.commit().map_err(|err| err.to_string())
+}
+
 fn migrate_snapshot_provenance(connection: &mut Connection) -> Result<(), String> {
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -838,6 +868,57 @@ pub(super) fn test_database() -> (TrackerDatabase, TestDatabaseDirectory) {
 mod tests {
     use super::*;
     use crate::tracker::{TrackedWindow, now_ms};
+
+    #[test]
+    fn history_migration_keeps_the_latest_close_per_window() {
+        let (database, _directory) = test_database();
+        let path = database.path().to_owned();
+        database
+            .connection
+            .execute_batch("DROP INDEX history_window_id_unique")
+            .unwrap();
+        let spec = serde_json::to_string(&RestoreSpec::default()).unwrap();
+        for (id, key, title, closed_at) in [
+            (10, "same", "Older", 10),
+            (11, "other", "Other", 20),
+            (12, "same", "Newest", 30),
+            (13, "same", "Out of order", 15),
+        ] {
+            let saved = TrackedWindow {
+                id: key.into(),
+                title: title.into(),
+                ..Default::default()
+            };
+            database.connection.execute(
+                "INSERT INTO history(id,window_id,payload_json,restore_json,closed_at_ms) VALUES(?1,?2,?3,?4,?5)",
+                params![id, key, serde_json::to_string(&saved).unwrap(), spec, closed_at],
+            ).unwrap();
+        }
+        drop(database);
+        let database = TrackerDatabase::open(&path).unwrap();
+        let mut window = database.history_entry(12).unwrap().unwrap().window;
+        assert_eq!(window.title, "Newest");
+        assert_eq!(
+            database
+                .history(10)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            [12, 11]
+        );
+        window.title = "Reclosed".into();
+        database
+            .add_history_with_restore(&window, &RestoreSpec::default(), 40)
+            .unwrap();
+        database
+            .add_history_with_restore(&window, &RestoreSpec::default(), 5)
+            .unwrap();
+        let history = database.history(10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].window.title, "Reclosed");
+        assert_eq!(history[0].closed_at_ms, 40);
+    }
 
     #[test]
     fn snapshots_record_the_saving_daemon_version_and_build_for_all_capture_paths() {

@@ -61,9 +61,17 @@ pub(crate) fn assign_pending_windows(
         .filter(|window| !baseline_ids.contains(&window.id) && !used.contains(&window.id))
         .cloned()
         .collect::<Vec<_>>();
-    for mut assignment in assign_windows(&specs, &candidates, &used, |index| {
-        pending[unresolved[index]].allow_recreated_tmux
-    }) {
+    for mut assignment in assign_windows(
+        &specs,
+        &candidates,
+        &used,
+        |index| pending[unresolved[index]].allow_recreated_tmux,
+        |index, window| {
+            pending[unresolved[index]]
+                .launched_terminal_pid
+                .is_none_or(|pid| u32::try_from(window.pid) == Ok(pid))
+        },
+    ) {
         assignment.pending_index = unresolved[assignment.pending_index];
         used.insert(assignment.window_id.clone());
         assignments.push(assignment);
@@ -76,6 +84,7 @@ pub(super) fn assign_windows(
     current: &[TrackedWindow],
     used_ids: &HashSet<String>,
     allow_recreated_tmux: impl Fn(usize) -> bool,
+    owner_matches: impl Fn(usize, &TrackedWindow) -> bool,
 ) -> Vec<WindowAssignment> {
     let mut pairs = Vec::new();
     let (mut current_restores, foreground): (Vec<_>, Vec<_>) = current
@@ -114,11 +123,9 @@ pub(super) fn assign_windows(
         }
     }
     for (spec_index, (wanted, restore)) in specs.iter().enumerate() {
-        for (window_index, window) in current
-            .iter()
-            .enumerate()
-            .filter(|(_, window)| !used_ids.contains(&window.id))
-        {
+        for (window_index, window) in current.iter().enumerate().filter(|(_, window)| {
+            !used_ids.contains(&window.id) && owner_matches(spec_index, window)
+        }) {
             if let Some(score) = window_match_score(
                 wanted,
                 restore,

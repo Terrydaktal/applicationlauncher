@@ -271,7 +271,7 @@ fn matching_prefers_stable_titles_over_candidate_order() {
         tracked_window("current-b", "Document B", "org.example.Editor"),
         tracked_window("current-a", "Document A", "org.example.Editor"),
     ];
-    let assignments = assign_windows(&specs, &current, &HashSet::new(), |_| false)
+    let assignments = assign_windows(&specs, &current, &HashSet::new(), |_| false, |_, _| true)
         .into_iter()
         .map(|assignment| (assignment.pending_index, assignment.window_id))
         .collect::<HashMap<_, _>>();
@@ -303,6 +303,7 @@ fn launched_window_matching_excludes_the_prelaunch_baseline() {
         restore: RestoreSpec::default(),
         outcome_index: 0,
         expected_window_id: None,
+        launched_terminal_pid: None,
         launched: true,
         allow_recreated_tmux: false,
         partial_note: None,
@@ -318,6 +319,30 @@ fn launched_window_matching_excludes_the_prelaunch_baseline() {
 
     assert_eq!(assignments.len(), 1);
     assert_eq!(assignments[0].window_id, "new");
+}
+
+#[test]
+fn simultaneous_restores_only_match_their_own_terminal() {
+    let make = |id, pid| TrackedWindow {
+        pid,
+        ..tracked_window(id, "Same terminal title", "xfce4-terminal")
+    };
+    let pending = PendingRestore {
+        wanted: make("saved", 0),
+        restore: RestoreSpec::default(),
+        outcome_index: 0,
+        expected_window_id: None,
+        launched_terminal_pid: Some(42),
+        launched: true,
+        allow_recreated_tmux: false,
+        partial_note: None,
+    };
+    let other = make("a-other-restore", 41);
+    let this = make("b-this-restore", 42);
+    let assignments =
+        assign_pending_windows(&[pending], &[other, this], &HashSet::new(), &HashSet::new());
+    assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments[0].window_id, "b-this-restore");
 }
 
 #[test]

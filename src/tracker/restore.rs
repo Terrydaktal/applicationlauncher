@@ -27,6 +27,7 @@ pub(crate) struct PendingRestore {
     pub restore: RestoreSpec,
     pub outcome_index: usize,
     pub expected_window_id: Option<String>,
+    pub launched_terminal_pid: Option<u32>,
     pub launched: bool,
     pub allow_recreated_tmux: bool,
     pub partial_note: Option<String>,
@@ -256,13 +257,13 @@ struct LaunchPlan {
 }
 
 impl LaunchPlan {
-    fn run(self) -> Result<(), String> {
+    fn run(self) -> Result<u32, String> {
         if let Some(socket) = &self.tmux_socket {
             super::tmux::ensure_socket_parent(socket)?;
         }
         let mut command = Command::new(&self.program);
         command.args(self.arguments);
-        crate::process::spawn_and_reap(command).map_err(|err| {
+        crate::process::spawn_and_reap_with_pid(command).map_err(|err| {
             format!(
                 "Could not launch {} with {}: {err}",
                 self.description,
@@ -289,7 +290,7 @@ fn prepare_restore_specs_with_refusals(
     refused: &HashMap<String, String>,
 ) -> PreparedRestore {
     let baseline_ids = current.iter().map(|window| window.id.clone()).collect();
-    let existing = assign_windows(specs, current, &HashSet::new(), |_| false);
+    let existing = assign_windows(specs, current, &HashSet::new(), |_| false, |_, _| true);
     let existing_by_spec = existing
         .into_iter()
         .map(|assignment| (assignment.pending_index, assignment))
@@ -331,6 +332,7 @@ fn prepare_restore_specs_with_refusals(
                 restore: restore.clone(),
                 outcome_index,
                 expected_window_id: Some(existing.window_id.clone()),
+                launched_terminal_pid: None,
                 launched: false,
                 allow_recreated_tmux: false,
                 partial_note: None,
@@ -366,6 +368,7 @@ fn prepare_restore_specs_with_refusals(
                 restore: restore.clone(),
                 outcome_index,
                 expected_window_id: None,
+                launched_terminal_pid: None,
                 launched: true,
                 allow_recreated_tmux: false,
                 partial_note: None,
@@ -381,7 +384,7 @@ fn prepare_restore_specs_with_refusals(
                 None
             };
         match launch(legacy_desktop.as_ref().unwrap_or(restore)) {
-            Ok((allow_recreated_tmux, partial_note)) => {
+            Ok((allow_recreated_tmux, partial_note, launched_terminal_pid)) => {
                 report.launched += 1;
                 report.outcomes.push(WindowRestoreOutcome {
                     title: wanted.title.clone(),
@@ -395,6 +398,7 @@ fn prepare_restore_specs_with_refusals(
                     restore: restore.clone(),
                     outcome_index,
                     expected_window_id: None,
+                    launched_terminal_pid,
                     launched: true,
                     allow_recreated_tmux,
                     partial_note,
@@ -425,12 +429,26 @@ fn prepare_restore_specs_with_refusals(
     }
 }
 
-fn launch(restore: &RestoreSpec) -> Result<(bool, Option<String>), String> {
-    let plan = launch_plan(restore).map_err(|error| error.to_string())?;
+fn launch(restore: &RestoreSpec) -> Result<(bool, Option<String>, Option<u32>), String> {
+    let mut plan = launch_plan(restore).map_err(|error| error.to_string())?;
+    let dedicated_terminal = restore.terminal_kind.is_some() || !restore.terminal_tabs.is_empty();
+    // Window tracking cannot attribute separate PTYs to a shared XFCE server PID.
+    if dedicated_terminal
+        && !plan
+            .arguments
+            .first()
+            .is_some_and(|arg| arg == "--disable-server")
+    {
+        plan.arguments.insert(0, "--disable-server".into());
+    }
     let recreates_tmux = plan.recreates_tmux;
     let partial_note = plan.partial_note.clone();
-    plan.run()?;
-    Ok((recreates_tmux, partial_note))
+    let pid = plan.run()?;
+    Ok((
+        recreates_tmux,
+        partial_note,
+        dedicated_terminal.then_some(pid),
+    ))
 }
 
 fn launch_plan(restore: &RestoreSpec) -> Result<LaunchPlan, LaunchUnavailable> {
@@ -1018,8 +1036,17 @@ fn tmux_terminal_launch_plan(restore: &RestoreSpec) -> Result<LaunchPlan, Launch
 }
 
 pub(super) fn tmux_terminal_arguments(tmux_arguments: Vec<String>) -> Vec<OsString> {
+    std::iter::once("--execute".into())
+        .chain(
+            tmux_viewer_command(tmux_arguments)
+                .into_iter()
+                .map(OsString::from),
+        )
+        .collect()
+}
+
+fn tmux_viewer_command(tmux_arguments: Vec<String>) -> Vec<String> {
     let mut arguments = [
-        "--execute",
         "fish",
         "-lc",
         // Saved values are argv, never interpolated into shell source. Remove
@@ -1029,9 +1056,9 @@ pub(super) fn tmux_terminal_arguments(tmux_arguments: Vec<String>) -> Vec<OsStri
         "set -e TMUX; set -e TMUX_PANE; status job-control full; command tmux $argv; exec fish -l",
         "--",
     ]
-    .map(OsString::from)
+    .map(String::from)
     .to_vec();
-    arguments.extend(tmux_arguments.into_iter().map(OsString::from));
+    arguments.extend(tmux_arguments);
     arguments
 }
 
@@ -1124,6 +1151,7 @@ pub(super) fn terminal_tab_arguments(
             }
             "tmux" => {
                 required_executable("tmux").map_err(|err| err.to_string())?;
+                required_executable("fish").map_err(|err| err.to_string())?;
                 let session = tab
                     .tmux_session
                     .as_ref()
@@ -1137,10 +1165,9 @@ pub(super) fn terminal_tab_arguments(
                         session.session_name
                     ));
                 }
-                let mut command = vec!["tmux".to_string()];
-                command
-                    .extend(super::tmux::attach_arguments(session).ok_or("Invalid tmux identity")?);
-                command
+                tmux_viewer_command(
+                    super::tmux::attach_arguments(session).ok_or("Invalid tmux identity")?,
+                )
             }
             "codex" | "agy" | "pi" | "htop" | "nvtop" => {
                 required_executable("fish").map_err(|err| err.to_string())?;

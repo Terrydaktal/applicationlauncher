@@ -116,6 +116,75 @@ impl Drop for TerminalUpgradeProtection {
 
 #[interface(name = "com.terrydaktal.ApplicationLauncher.Tracker1", spawn = false)]
 impl TrackerApi {
+    #[zbus(name = "SetLifecycleWindowClosing")]
+    async fn set_lifecycle_window_closing(
+        &self,
+        job: &str,
+        id: &str,
+        pid: i32,
+        closing: bool,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let refused = || zbus::fdo::Error::AccessDenied("Invalid window update worker".into());
+        if id.is_empty()
+            || id.len() > 128
+            || pid <= 1
+            || job.is_empty()
+            || job.len() > 120
+            || !job.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(refused());
+        }
+        let sender = header.sender().ok_or_else(refused)?;
+        // Tracker calls are ordered. A reply behind a full method queue on the
+        // serving connection cannot reach this handler until it returns.
+        let identity = zbus::connection::Builder::session()?
+            .method_timeout(std::time::Duration::from_secs(2))
+            .build()
+            .await?;
+        if identity.server_guid() != connection.server_guid() {
+            return Err(refused());
+        }
+        let bus = zbus::fdo::DBusProxy::new(&identity).await?;
+        let caller = bus
+            .get_connection_unix_process_id(sender.clone().into())
+            .await?;
+        let directory = self.0.lifecycle_directory().join(job);
+        let saved = crate::lifecycle::read_private(&directory.join("worker.json"))
+            .map_err(|_| refused())?;
+        if saved["pid"].as_u64() != Some(u64::from(caller))
+            || !crate::lifecycle::worker_alive(&directory)
+        {
+            return Err(refused());
+        }
+        let mut state = self.0.0.state.lock().unwrap();
+        if closing {
+            if state.windows.get(id).is_none_or(|window| {
+                window.pid == pid
+                    && matches!(
+                        window.class.to_ascii_lowercase().as_str(),
+                        "xfce4-terminal" | "org.xfce.terminal"
+                    )
+            }) {
+                state
+                    .lifecycle_window_closures
+                    .retain(|_, (_, expiry)| *expiry > Instant::now());
+                state.lifecycle_window_closures.insert(
+                    id.to_owned(),
+                    (pid, Instant::now() + Duration::from_secs(300)),
+                );
+            }
+        } else if state
+            .lifecycle_window_closures
+            .get(id)
+            .is_some_and(|(owner, _)| *owner == pid)
+        {
+            state.lifecycle_window_closures.remove(id);
+        }
+        Ok(())
+    }
+
     #[zbus(name = "BeginApplicationUpdatePreview")]
     pub(super) fn begin_application_update_preview(&self, window_id: &str) -> String {
         let result = (|| {
