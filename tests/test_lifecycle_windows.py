@@ -6,13 +6,15 @@ import json
 import os
 from pathlib import Path
 import shlex
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "src/lifecycle"
 spec = importlib.util.spec_from_file_location("lifecycle_worker", SOURCE / "worker.py")
@@ -46,11 +48,15 @@ class Coordinator(unittest.TestCase):
                 if action == fault:
                     raise worker.Refused(f"injected {fault} failure")
                 if action == "Capture":
-                    result = dict(records=[record], capabilities=dict(hold=capabilities))
+                    result = dict(records=[record], capabilities=dict(hold=capabilities),
+                                  owner=dict(pid=20), installed=saved["image"])
+                elif action == "Stage":
+                    result = dict(pid=90)
                 elif action == "Publish":
                     statuses.append(value)
                     result = {}
-                elif action == "Records": result = dict(records=[dict(child_pid=80)])
+                elif action == "Records":
+                    result = dict(records=[dict(child_pid=80)], pid=90)
                 elif action == "Commit":
                     if "verified" not in events:
                         raise AssertionError("Original window was closed before the application was verified")
@@ -83,9 +89,12 @@ class Coordinator(unittest.TestCase):
                 events.append("verified")
                 if fault == "verify": raise worker.Refused("Wrong conversation")
             patches.enter_context(patch.object(worker, "verify_program", side_effect=verify))
-            patches.enter_context(patch.object(worker, "process", return_value=dict(pid=80, foreground=80)))
+            patches.enter_context(patch.object(worker, "process",
+                side_effect=lambda pid: dict(pid=pid, foreground=80, image=saved["image"])))
             patches.enter_context(patch.object(worker, "foreground", return_value=({}, saved)))
             patches.enter_context(patch.object(window.WindowUpdate, "verify_tmux", side_effect=verify))
+            patches.enter_context(patch.object(window.WindowUpdate, "discard_tmux_viewer",
+                side_effect=lambda staged: events.append(("rolled-back-viewer", staged["pid"]))))
             system = System()
             class Backend:
                 def operate(self, action, value):
@@ -212,8 +221,49 @@ class Coordinator(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertNotIn("retired-tmux-client", events)
 
+    def test_failed_tmux_handover_rolls_back_only_the_staged_viewer(self):
+        for external in (False, True):
+            for fault in ("Release", "verify"):
+                with self.subTest(external=external, fault=fault):
+                    result, events, _, _ = self.run_job(fault, application="tmux", external=external)
+                    self.assertFalse(result["ok"])
+                    self.assertIsNone(result["recovery_failure"])
+                    self.assertIn(("rolled-back-viewer", 90), events)
+                    self.assertNotIn("Recover", events)
+                    self.assertNotIn("Commit", events)
+                    self.assertNotIn("retired-tmux-client", events)
+
+    def test_tmux_commit_failure_keeps_replacement_after_retirement_starts(self):
+        result, events, _, _ = self.run_job("Commit", application="tmux", external=True)
+        self.assertFalse(result["ok"])
+        self.assertIn("Recover", events)
+        self.assertNotIn(("rolled-back-viewer", 90), events)
 
 class SharedAdapters(unittest.TestCase):
+    def test_rollback_signals_only_the_staged_process_when_original_window_survives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            original = worker.process(os.getpid())
+            child = subprocess.Popen(["/usr/bin/sleep", "20"])
+            try:
+                staged = worker.process(child.pid)
+                backend = Mock()
+                job = window.WindowUpdate({}, object(), directory, backend=backend)
+                job.snapshot = dict(owner=dict(pid=original["pid"], start=original["start"],
+                                               exe=original["executable"]), window=dict(id="original"))
+                job.tabs = [dict(program=dict(process=original))]
+                backend.desktop.call.return_value = dict(missing=True)
+                with self.assertRaisesRegex(worker.Refused, "original window disappeared"):
+                    job.discard_tmux_viewer(staged)
+                self.assertIsNone(child.poll())
+                backend.desktop.call.side_effect = [{}, {"windows": [{"id": "staged", "pid": child.pid}]}]
+                job.discard_tmux_viewer(staged)
+                self.assertEqual(child.wait(timeout=2), -signal.SIGTERM)
+                self.assertTrue(worker.same_process(original))
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    child.wait(timeout=2)
+
     def test_codex_return_shell_is_not_signalled_before_replacement_verification(self):
         codex = dict(pid=60, start=70, image=[1, 2, 3, 4], tty=1, parent=50, group=50,
                      executable="/fixture/codex")

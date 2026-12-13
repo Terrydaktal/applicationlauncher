@@ -7,8 +7,9 @@ import shutil
 import subprocess
 import tempfile
 import termios
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_lifecycle_windows import worker, window
 
@@ -154,18 +155,22 @@ class TmuxWindowUpdates(unittest.TestCase):
                             def controlling_terminal():
                                 os.setsid()
                                 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-                            argv = list(tab["argv"])
-                            attach_index = argv.index("if-shell")
-                            argv[attach_index:attach_index] = ["wait-for", "allow-attachment", ";"]
-                            environment["TMUX_TMPDIR"] = str(fixture.root)
-                            replacement = subprocess.Popen(argv, executable=tab["executable"],
+                            program = dict(tab["program"], argv=list(tab["program"]["argv"]))
+                            attach_index = program["argv"].index("if-shell")
+                            program["argv"][attach_index:attach_index] = ["wait-for", "allow-attachment", ";"]
+                            launch = worker.program_launch_command(program, return_shell=tab["return_shell"])
+                            environment.update(TMUX_TMPDIR=str(fixture.root), HOME=str(fixture.root),
+                                               XDG_CONFIG_HOME=str(fixture.root), XDG_DATA_HOME=str(fixture.root))
+                            replacement = subprocess.Popen(launch["argv"], executable=launch["executable"],
                                 cwd=tab["cwd"], env=environment, stdin=slave, stdout=slave, stderr=slave,
                                 preexec_fn=controlling_terminal)
-                            self.assertEqual(worker.process(replacement.pid)["image"], installed)
+                            self.assertEqual(worker.process(replacement.pid)["image"], tab["return_shell"]["image"])
                             read_process = worker.process
+                            client_pids = set()
                             def without_replacement_arguments(pid):
                                 saved = read_process(pid)
-                                if pid == replacement.pid:
+                                if saved["parent"] == replacement.pid and saved["image"] == installed:
+                                    client_pids.add(pid)
                                     saved["arguments"] = ["tmux"]
                                 return saved
                             run_tmux = worker.run_tmux
@@ -175,7 +180,7 @@ class TmuxWindowUpdates(unittest.TestCase):
                                 self.assertEqual(args[0]["socket"], server["socket"])
                                 result = run_tmux(*args, **options)
                                 if args[1] == "list-clients" and not saw_pending:
-                                    self.assertNotIn(str(replacement.pid), [row.split("\t")[0] for row in result.splitlines()])
+                                    self.assertTrue(client_pids.isdisjoint(int(row.split("\t")[0]) for row in result.splitlines()))
                                     saw_pending = True
                                     fixture.tmux("wait-for", "-S", "allow-attachment")
                                 return result
@@ -187,7 +192,8 @@ class TmuxWindowUpdates(unittest.TestCase):
                             self.assertTrue(worker.same_process(server["process"]))
                             self.assertEqual(fixture.tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}"), panes)
                             self.assertIsNone(original.child.poll(), "The old client exited before verification")
-                            connection = worker.client_connection(server, replacement.pid)
+                            client_pid, = client_pids
+                            connection = worker.client_connection(server, client_pid)
                             self.assertEqual(connection["read_only"], read_only)
 
                             fixture.tmux("new-session", "-d", "-s", "wrong", "/bin/sleep", "60")
@@ -197,10 +203,34 @@ class TmuxWindowUpdates(unittest.TestCase):
                                 with self.assertRaisesRegex(worker.Refused, "exact existing server/session"):
                                     job.verify_replacement()
                             query.assert_called_once()
+                            fixture.tmux("respawn-pane", "-k", "-t", "=wrong:", "fish", "--no-config", "-c", "exit")
+                            marker = fixture.root / "returned-to-fish"
+                            deadline = time.monotonic() + 5
+                            while os.tcgetpgrp(master) != replacement.pid and time.monotonic() < deadline:
+                                time.sleep(0.02)
+                            self.assertEqual(os.tcgetpgrp(master), replacement.pid)
+                            # Reply to terminal queries like XFCE; Fish can flush input
+                            # typed before it has initialized its interactive reader.
+                            os.set_blocking(master, False)
+                            transcript = bytearray()
+                            while not marker.exists() and time.monotonic() < deadline:
+                                try:
+                                    output = os.read(master, 65536)
+                                    transcript.extend(output)
+                                    if b"\x1b[c" in output or b"\x1b[0c" in output:
+                                        os.write(master, b"\x1b[?1;2c")
+                                    if b"\x1b[6n" in output:
+                                        os.write(master, b"\x1b[1;1R")
+                                except BlockingIOError:
+                                    pass
+                                os.write(master, f"echo $fish_pid > {marker}\n".encode())
+                                time.sleep(0.1)
+                            self.assertTrue(marker.exists(), repr(transcript[-600:]))
+                            self.assertEqual(marker.read_text().strip(), str(replacement.pid))
                         finally:
                             if replacement is not None:
                                 if replacement.poll() is None:
-                                    replacement.terminate()
+                                    replacement.kill()
                                 replacement.wait(timeout=5)
                             os.close(master)
                             os.close(slave)

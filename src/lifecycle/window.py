@@ -1,8 +1,10 @@
 """Daemon-owned window update coordinator. Terminal helpers contain no app adapters."""
+from contextlib import ExitStack
 import json
 import copy
 import os
 from pathlib import Path
+import select
 import signal
 import stat
 import time
@@ -39,6 +41,10 @@ def scope_fingerprint(tabs):
                            return_shell={key: tab["return_shell"][key] for key in ("source", "image", "argv0")}
                                if "return_shell" in tab else None))
     return worker.plan_identity(values)
+
+
+def preserves_program(tab):
+    return tab["program"]["kind"] == "tmux"
 
 
 class WindowUpdate:
@@ -174,8 +180,8 @@ class WindowUpdate:
     def stage_tabs(self):
         staged = []
         for tab in self.tabs:
-            command = {key: tab[key] for key in ("argv", "executable", "cwd", "active", "title", "environment") if key in tab}
             program = tab["program"]
+            command = {key: tab[key] for key in ("argv", "executable", "cwd", "active", "title", "environment") if key in tab}
             shell = tab.get("return_shell")
             # Fish may update the title during startup. Its child shim sets the
             # title at application launch instead of the earlier terminal gate.
@@ -314,8 +320,19 @@ class WindowUpdate:
         for tab, record in zip(self.tabs, records, strict=True):
             program = self.handoff_program(tab)
             if program["kind"] == "tmux":
-                root = worker.process(record["child_pid"])
-                _, active = worker.foreground(root["pid"], root["foreground"])
+                deadline = time.monotonic() + 5
+                while True:
+                    root = worker.process(record["child_pid"])
+                    try:
+                        _, active = worker.foreground(root["pid"], root["foreground"])
+                    except (OSError, worker.Refused):
+                        if "return_shell" not in tab or time.monotonic() >= deadline:
+                            raise
+                    else:
+                        if ("return_shell" not in tab or worker.kind(active) == "tmux"
+                                or time.monotonic() >= deadline):
+                            break
+                    time.sleep(0.05)
                 if active["image"] != program["installed"]:
                     raise worker.Refused("The replacement tmux client is not running the selected installed build")
                 self.verify_tmux(program, active, attachment_timeout=5)
@@ -323,7 +340,67 @@ class WindowUpdate:
                 worker.verify_program(program, record["child_pid"])
         self.event("applications_verified")
 
+    def track_closure(self, window, closing=True):
+        job = self.request.get("job_id")
+        if not job or not window:
+            return
+        service = "com.terrydaktal.ApplicationLauncher"
+        try:
+            self.system.call(service, "/Tracker", service + ".Tracker1", "SetLifecycleWindowClosing",
+                             "(ssib)", [job, window["id"], window["pid"], closing])
+        except Exception as error:
+            if not any(name in str(error) for name in ("UnknownMethod", "NameHasNoOwner", "ServiceUnknown")):
+                raise
+
+    def desktop(self, stack):
+        if self.backend is not None:
+            return self.backend.desktop
+        from lifecycle_external import Desktop
+        desktop = Desktop(self.system)
+        stack.callback(desktop.close)
+        return desktop
+
+    def discard_tmux_viewer(self, staged):
+        saved = self.snapshot["owner"]
+        if staged["pid"] == saved["pid"]:
+            raise worker.Refused("The staged terminal is not distinct from the original")
+        original = worker.process(saved["pid"])
+        if (original["start"] != saved["start"]
+                or original["executable"] != saved.get("exe", saved.get("executable"))
+                or not all(worker.same_process(tab["program"]["process"]) for tab in self.tabs)):
+            raise worker.Refused("The original terminal or tmux attachment changed; replacement retained for recovery")
+        with ExitStack() as stack:
+            desktop = self.desktop(stack)
+            original_id = self.snapshot["window"]["id"]
+            if desktop.call("capture", pid=original["pid"], id=original_id, allowMissing=True).get("missing"):
+                raise worker.Refused("The original window disappeared; replacement retained for recovery")
+            if not worker.same_process(staged):
+                return  # This exact staged terminal has already exited.
+            windows = desktop.call("list", pid=staged["pid"])["windows"]
+            if len(windows) > 1:
+                raise worker.Refused("The replacement has additional windows; retained for recovery")
+            descriptor = os.pidfd_open(staged["pid"])
+            try:
+                if not worker.same_process(staged):
+                    return
+                if windows:
+                    self.track_closure(windows[0])
+                signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+                if not select.select([descriptor], [], [], 5)[0]:
+                    raise worker.Refused("The staged tmux viewer did not close; no force-kill was attempted")
+            finally:
+                os.close(descriptor)
+        self.event("replacement_discarded", pid=staged["pid"])
+
     def run(self):
+        with ExitStack() as lock:
+            return self.run_locked(lock)
+
+    def run_locked(self, lock):
+        staged = None
+        attachment_only = release_attempted = retiring = False
+        original_window = None
+        marked_original = False
         try:
             self.publish("preparing", "The lifecycle backend is preparing this exact terminal update")
             with self.timings.span("capture", route="compatibility" if self.backend else "native"):
@@ -331,7 +408,7 @@ class WindowUpdate:
             with self.timings.span("tab_plan"):
                 self.tabs = self.capture_tabs(self.snapshot)
             if (self.backend is None and not self.snapshot.get("capabilities", {}).get("hold")
-                    and any(tab["program"]["kind"] != "tmux" for tab in self.tabs)):
+                    and any(not preserves_program(tab) for tab in self.tabs)):
                 original_scope = scope_fingerprint(self.tabs)
                 with self.timings.span("fallback_select", route="compatibility"):
                     self.backend = self.compatibility_backend()
@@ -353,52 +430,66 @@ class WindowUpdate:
                 elif program["kind"] == "agy":
                     description += f"; conversation {program['session_id']}"
                 descriptions.append(description)
+            attachment_only = all(preserves_program(tab) for tab in self.tabs)
             self.publish("ready", "\n".join(descriptions) + "\nThe terminal and supported applications use the latest installed builds. tmux servers and pane applications stay running.",
-                         preserves_processes=all(tab["program"]["kind"] == "tmux" for tab in self.tabs))
+                         preserves_processes=attachment_only)
             with self.timings.span("confirmation_wait"):
                 self.remote("AwaitConfirmation", timeout=310000)
-            with worker.operation_lock():
-                with self.timings.span("revalidate", attempt=1):
-                    self.revalidate()
-                with self.timings.span("restart_plan"):
-                    atomic_record(self.directory / "restart-plan.json", dict(protocol=1, request=self.request,
-                        snapshot=self.snapshot, tabs=self.tabs, scope="terminal and supported applications; preserve tmux servers and panes",
-                        image_retention="Open descriptors during handover only; no executable backups"))
-                self.event("confirmed")
-                self.publish("running", "Staging the replacement terminal; original window remains open")
-                with self.timings.span("stage_replacement"):
-                    self.remote("Stage", dict(tabs=self.stage_tabs()))
-                with self.timings.span("revalidate", attempt=2):
-                    self.revalidate()
-                if (any(tab["program"]["kind"] != "tmux" for tab in self.tabs)
-                        and self.snapshot.get("capabilities", {}).get("hold")):
-                    self.remote("Hold")
+            lock.enter_context(worker.operation_lock())
+            with self.timings.span("revalidate", attempt=1):
+                self.revalidate()
+            original_window = self.snapshot.get("window")
+            with self.timings.span("restart_plan"):
+                atomic_record(self.directory / "restart-plan.json", dict(protocol=1, request=self.request,
+                    snapshot=self.snapshot, tabs=self.tabs, scope="terminal and supported applications; preserve tmux servers and panes",
+                    image_retention="Open descriptors during handover only; no executable backups"))
+            self.event("confirmed")
+            self.publish("running", "Staging the replacement terminal; original window remains open")
+            with self.timings.span("stage_replacement"):
+                stage = self.remote("Stage", dict(tabs=self.stage_tabs()))
+                if attachment_only:
+                    staged = worker.process(stage["pid"])
+                    if (staged["pid"] == self.snapshot["owner"]["pid"]
+                            or staged["image"] != self.snapshot.get("pinned", self.snapshot.get("installed"))):
+                        raise worker.Refused("Cannot verify the staged terminal for a reversible tmux handover")
+            with self.timings.span("revalidate", attempt=2):
+                self.revalidate()
+            if (any(not preserves_program(tab) for tab in self.tabs)
+                    and self.snapshot.get("capabilities", {}).get("hold")):
+                self.remote("Hold")
+            if not attachment_only:
+                self.track_closure(original_window)
+                marked_original = bool(original_window and self.request.get("job_id"))
+            for tab in self.tabs:
+                with self.timings.span("stop_application"):
+                    self.stop_tab(tab)
+            self.event("applications_stopped")
+            with self.timings.span("release"):
+                release_attempted = True
+                self.remote("Release", {"present": not attachment_only})
+            self.released = True
+            with self.timings.span("verify"):
+                self.verify_replacement()
+            self.track_closure(original_window)
+            marked_original = bool(original_window and self.request.get("job_id"))
+            retiring = True
+            if self.backend is not None:
+                # Retire old clients only after their replacement attachment
+                # is verified. The server and its pane applications stay live.
                 for tab in self.tabs:
-                    with self.timings.span("stop_application"):
-                        self.stop_tab(tab)
-                self.event("applications_stopped")
-                with self.timings.span("release"):
-                    self.remote("Release")
-                self.released = True
-                with self.timings.span("verify"):
-                    self.verify_replacement()
-                if self.backend is not None:
-                    # Retire old clients only after their replacement attachment
-                    # is verified. The server and its pane applications stay live.
-                    for tab in self.tabs:
-                        if tab["program"]["kind"] == "tmux": self.stop_tab(tab, retire_tmux=True)
-                for tab in self.tabs:
-                    self.verify_return_shells(tab)
-                self.publish("closing", "Applications verified; handing over to the replacement window")
-                with self.timings.span("commit"):
-                    committed = self.remote("Commit")
-                self.original_closed = bool(committed.get("original_closed"))
-                message = "Terminal and applications updated in place; exact application sessions preserved"
-                if any(tab["program"]["kind"] == "agy" for tab in self.tabs):
-                    message += ". agy sign-in was not verified."
-                self.publish("complete", message, **committed)
-                self.event("complete")
-                return dict(ok=True, message="Terminal update completed and verified")
+                    if tab["program"]["kind"] == "tmux": self.stop_tab(tab, retire_tmux=True)
+            for tab in self.tabs:
+                self.verify_return_shells(tab)
+            self.publish("closing", "Applications verified; handing over to the replacement window")
+            with self.timings.span("commit"):
+                committed = self.remote("Commit")
+            self.original_closed = bool(committed.get("original_closed"))
+            message = "Terminal and applications updated in place; exact application sessions preserved"
+            if any(tab["program"]["kind"] == "agy" for tab in self.tabs):
+                message += ". agy sign-in was not verified."
+            self.publish("complete", message, **committed)
+            self.event("complete")
+            return dict(ok=True, message="Terminal update completed and verified")
         except Exception as error:
             message = str(error)
             failure = worker.failure_details(error)
@@ -406,8 +497,18 @@ class WindowUpdate:
             self.event("failed", interrupted=self.interrupted, released=self.released, error=message, failure=failure)
             try:
                 with self.timings.span("recover"):
-                    recovery = self.remote("Recover" if self.interrupted or self.released else "Discard")
+                    if attachment_only and release_attempted and not retiring and not self.interrupted:
+                        self.discard_tmux_viewer(staged)
+                        recovery = {}
+                    else:
+                        recovery = self.remote("Recover" if self.interrupted or self.released else "Discard")
                 self.original_closed = bool(recovery.get("original_closed", self.original_closed))
+                if marked_original and not self.original_closed:
+                    with ExitStack() as stack:
+                        actual = self.desktop(stack).call("capture", pid=original_window["pid"],
+                                                         id=original_window["id"], allowMissing=True)
+                        if not actual.get("missing"):
+                            self.track_closure(original_window, closing=False)
             except Exception as recovery_error:
                 recovery_failure = worker.failure_details(recovery_error)
             try:

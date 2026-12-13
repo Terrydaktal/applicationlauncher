@@ -16,7 +16,7 @@ import uuid
 
 import lifecycle_worker as worker
 import lifecycle_timing as update_timing
-from lifecycle_window import WindowUpdate, atomic_record, scope_fingerprint
+from lifecycle_window import WindowUpdate, atomic_record, preserves_program, scope_fingerprint
 
 PLACEMENT_XML = """<node><interface name='com.terrydaktal.ApplicationLauncher.Placement1'>
 <method name='Result'><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
@@ -204,7 +204,7 @@ def inspect(windows, system):
                 snapshot = capture(system, desktop, window)
                 tabs = planner.capture_tabs(snapshot)
                 row.update(eligible=True, recommended=True, tabs=[tab["cwd"] for tab in tabs],
-                    preserves_processes=all(tab["program"]["kind"] == "tmux" for tab in tabs), executable=snapshot["binary"],
+                    preserves_processes=all(preserves_program(tab) for tab in tabs), executable=snapshot["binary"],
                     status="ready", message="Daemon-managed replacement; the old terminal needs no updater API")
                 row["external"] = dict(window=dict(id=window["id"], pid=window["pid"], title=window["title"]),
                     owner=snapshot["owner"], records=snapshot["records"], binary=snapshot["binary"], installed=snapshot["installed"],
@@ -395,7 +395,7 @@ class Backend:
                 self.new_window = self.desktop.call("place", pid=self.replacement.pid, saved=self.snapshot["window"])
                 actual = self.desktop.call("capture", pid=self.replacement.pid, id=self.new_window["id"])
                 same_placement(self.snapshot["window"], actual, True)
-                return {}
+                return dict(pid=self.replacement.pid)
             except GateIdentityError:
                 raise
             except (worker.Refused, OSError) as error:
@@ -443,7 +443,7 @@ class Backend:
             for connection in self.connections: connection.sendall(b"S")
             # An old terminal may auto-close as its child exits. Show the already
             # placed replacement immediately, while exact app verification runs.
-            self.present()
+            if value.get("present", True): self.present()
             return {}
         if action == "Records": return self.records()
         if action == "Commit":

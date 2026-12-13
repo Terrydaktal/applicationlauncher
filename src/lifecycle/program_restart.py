@@ -29,7 +29,7 @@ def exit_receipt(path):
 
 
 def returns_to_fish(program):
-    return program["kind"] in {"codex", "agy", "htop", "nvtop", "pi"}
+    return program["kind"] in {"codex", "agy", "htop", "nvtop", "pi", "tmux"}
 
 
 def fish_command(executable, arguments, shell, receipt=None, *, environment_file=None, title="", kind=""):
