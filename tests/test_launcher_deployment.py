@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -50,6 +51,7 @@ esac
         # stubs are fixture-only and cannot stop the user's launcher or daemon.
         self.executable(self.commands / "readlink", """
 case "${@: -1}" in
+  "/proc/${FIXTURE_GUI_PID:-none}/exe") exec /usr/bin/readlink "$@" ;;
   /proc/*/exe) printf '/fixture/unrelated-process\n' ;;
   *) exec /usr/bin/readlink "$@" ;;
 esac
@@ -180,6 +182,24 @@ esac
         self.assertEqual(self.builds(), [])
         self.assertEqual(self.events().count("probe-gui"), 1)
         self.assertEqual(self.events().count("probe-daemon"), 1)
+
+    def test_handover_waits_for_gui_to_finish_saving_after_shutdown_request(self):
+        # Only this fixture process is visible to the wrapper's /proc scan.
+        gui = self.commands / "applicationlauncher"
+        shutil.copy2("/usr/bin/bash", gui)
+        with socket.socket(socket.AF_UNIX) as control:
+            control.bind(str(self.runtime / "applicationlauncher-windows.sock"))
+            process = subprocess.Popen([str(gui), "-c", """
+                until grep -qs '^gui --shutdown$' "$FIXTURE_ROOT/events"; do sleep 0.01; done
+                sleep 0.2
+                echo saved >> "$FIXTURE_ROOT/events"
+            """], env=self.env, start_new_session=True)
+            self.processes.append(process)
+            self.env["FIXTURE_GUI_PID"] = str(process.pid)
+            self.run_wrapper()
+            self.assertEqual(process.wait(timeout=2), 0)
+        events = self.events()
+        self.assertLess(events.index("saved"), events.index("daemon --install"))
 
     def test_newer_source_is_a_warning_not_a_build(self):
         self.repo.joinpath("src").mkdir()

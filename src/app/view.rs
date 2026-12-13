@@ -120,7 +120,11 @@ pub(super) fn search_bar(
 }
 
 impl eframe::App for App {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if !self.info_only_host.enabled && input.viewport_id == egui::ViewportId::ROOT {
+            self.window_size
+                .observe(input, ctx.zoom_factor(), Instant::now());
+        }
         applicationlauncher::observe! { applicationlauncher::observability::sample_gui_frame(input); }
         let ignored = self.ime_input_filter.filter(input);
         if ignored != 0 {
@@ -167,6 +171,6 @@ impl eframe::App for App {
         {
             state.flush_pending_save_now();
         }
-        self.save_window_size();
+        self.window_size.save_pending();
     }
 }

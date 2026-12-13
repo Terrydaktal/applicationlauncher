@@ -35,7 +35,7 @@ use launch::*;
 mod search;
 use search::*;
 mod app;
-use app::{App, BorderOverlay, get_monitors, load_window_size};
+use app::{App, BorderOverlay, LauncherSize, get_monitors};
 
 fn launcher_native_options(
     width: f32,
@@ -513,12 +513,17 @@ fn main() -> eframe::Result {
         }
     }
 
-    let (width, height) = load_window_size();
+    let window_size = LauncherSize::load();
 
     let title = LAUNCHER_WINDOW_TITLE;
 
     let info_only = terminal_info.is_some();
-    let options = launcher_native_options(width, height, title, info_only);
+    let options = launcher_native_options(
+        window_size.logical.x,
+        window_size.logical.y,
+        title,
+        info_only,
+    );
 
     let result = eframe::run_native(
         title,
@@ -546,6 +551,7 @@ fn main() -> eframe::Result {
 
             let mut app = App::new(
                 cc,
+                window_size,
                 close_on_blur,
                 force_theme,
                 mode,

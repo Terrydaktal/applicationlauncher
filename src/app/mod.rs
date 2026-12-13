@@ -14,12 +14,12 @@ mod view;
 #[cfg(test)]
 mod window_branding_tests;
 mod window_list;
+mod window_size;
 use eframe::egui;
 pub(crate) use helpers::{
     effective_list_row_height, filtered_search_cache_key, grid_move_down, grid_move_up, inset_rect,
-    load_window_size, nearest_center_index, paint_centered_title_job, paint_icon_in_rect,
-    selected_row_accent_size, setup_system_fonts, show_immediate_icon_tooltip,
-    window_search_refresh_deadline,
+    nearest_center_index, paint_centered_title_job, paint_icon_in_rect, selected_row_accent_size,
+    setup_system_fonts, show_immediate_icon_tooltip, window_search_refresh_deadline,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use crate::models::*;
 use crate::*;
+pub(crate) use window_size::LauncherSize;
 
 const HISTORY_POPUP_REFRESH_INTERVAL_MS: u64 = 750;
 const WINDOW_LAST_ACTIVATION_COLUMN_WIDTH: f32 = 42.0;
@@ -347,8 +348,7 @@ pub(crate) struct App {
     ui_event_rx: std::sync::mpsc::Receiver<UiEvent>,
     kwin_window_feed_setup_rx: Option<Receiver<Result<(), String>>>,
     repaint_ctx: egui::Context,
-    width: f32,
-    height: f32,
+    window_size: LauncherSize,
     ui_scale: f32,
     pending_ui_scale: f32,
     settings_menu_scale_anchor: f32,
@@ -746,6 +746,7 @@ impl App {
 
     pub(crate) fn new(
         cc: &eframe::CreationContext<'_>,
+        window_size: LauncherSize,
         close_on_blur: bool,
         force_theme: Option<String>,
         mode: LauncherMode,
@@ -777,7 +778,6 @@ impl App {
         cc.egui_ctx.set_visuals(visuals);
 
         let kdotool_path = get_kdotool_path();
-        let (width, height) = load_window_size();
         let pinned_apps = load_pinned_apps();
         let pinned_app_positions = helpers::index_pinned_apps(&pinned_apps);
         let settings = load_launcher_settings();
@@ -898,8 +898,7 @@ impl App {
             ui_event_rx,
             kwin_window_feed_setup_rx: Some(kwin_window_feed_setup_rx),
             repaint_ctx: cc.egui_ctx.clone(),
-            width,
-            height,
+            window_size,
             ui_scale: settings.ui_scale,
             pending_ui_scale: settings.ui_scale,
             settings_menu_scale_anchor: settings.ui_scale,
@@ -1011,20 +1010,6 @@ impl App {
     pub(crate) fn start_info_only(&mut self) {
         self.info_only_host.enabled = true;
         self.search_focus_until = None;
-    }
-
-    fn save_window_size(&self) {
-        if self.info_only_host.enabled {
-            return;
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let dir = PathBuf::from(format!("{}/.config/applicationlauncher", home));
-            let path = dir.join("window_size.txt");
-            let base_width = (self.width * self.ui_scale).clamp(300.0, 1920.0);
-            let base_height = (self.height * self.ui_scale).clamp(200.0, 1080.0);
-            let content = format!("{}\n{}", base_width, base_height);
-            crate::settings::queue_write(path, content);
-        }
     }
 
     fn launcher_settings_snapshot(&self) -> LauncherSettings {

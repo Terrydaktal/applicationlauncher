@@ -1085,10 +1085,9 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(LAUNCHER_WINDOW_TITLE.into()));
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::Vec2::ZERO));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-            self.width,
-            self.height,
-        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+            self.window_size.logical / ctx.zoom_factor(),
+        ));
     }
 
     pub(super) fn show_info_only(&mut self, ctx: &egui::Context) -> bool {

@@ -17,14 +17,8 @@ impl App {
         if let Some(deadline) = self.settings_save_deadline {
             ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
         }
-        // Track window size changes in memory
-        let current_size = ctx.viewport_rect().size();
-        if !self.info_only_host.enabled
-            && ((current_size.x - self.width).abs() > 1.0
-                || (current_size.y - self.height).abs() > 1.0)
-        {
-            self.width = current_size.x;
-            self.height = current_size.y;
+        if let Some(delay) = self.window_size.save_if_due(Instant::now()) {
+            ctx.request_repaint_after(delay);
         }
 
         let mut handled_focus_launcher = false;

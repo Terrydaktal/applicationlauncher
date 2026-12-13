@@ -878,31 +878,6 @@ pub(super) fn sort_cached_windows_by_last_activation(results: &mut FilteredSearc
     true
 }
 
-pub(crate) fn load_window_size() -> (f32, f32) {
-    if let Ok(home) = std::env::var("HOME") {
-        let path = PathBuf::from(format!(
-            "{}/.config/applicationlauncher/window_size.txt",
-            home
-        ));
-        if path.exists() {
-            if let Ok(content) = std::fs::read_to_string(path) {
-                let lines: Vec<&str> = content.lines().collect();
-                if lines.len() >= 2 {
-                    if let (Ok(w), Ok(h)) = (
-                        lines[0].trim().parse::<f32>(),
-                        lines[1].trim().parse::<f32>(),
-                    ) {
-                        let w = w.clamp(300.0, 1920.0);
-                        let h = h.clamp(200.0, 1080.0);
-                        return (w, h);
-                    }
-                }
-            }
-        }
-    }
-    (980.0, 560.0) // Default size
-}
-
 pub(crate) fn setup_system_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 

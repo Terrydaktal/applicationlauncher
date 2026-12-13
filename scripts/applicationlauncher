@@ -176,8 +176,8 @@ force_stop_named_processes() {
 
 wait_for_named_processes_to_exit() {
 	local name="$1"
-	local pids
-	for _ in {1..50}; do
+	local attempts="${2:-50}" i pids
+	for ((i = 0; i < attempts; i++)); do
 		pids="$(process_ids_for_executable "$name")"
 		if [[ -z "$pids" ]]; then
 			return 0
@@ -201,16 +201,17 @@ ensure_daemon_running() {
 }
 
 close_deployment_processes() {
-	# Ask newer launchers to close through their control socket first. The exact
-	# process fallback also handles older binaries and an unresponsive GUI.
-	if [[ -S "$socket_path" && -x "$binary" ]]; then
-		"$binary" --shutdown >/dev/null 2>&1 || true
+	# The socket reply only acknowledges the request. Give the GUI time to
+	# finish its settings writes before falling back to signals.
+	if [[ ! -S "$socket_path" || ! -x "$binary" ]] ||
+		! "$binary" --shutdown >/dev/null 2>&1 ||
+		! wait_for_named_processes_to_exit applicationlauncher 20; then
+		stop_named_processes applicationlauncher
+		wait_for_named_processes_to_exit applicationlauncher || {
+			force_stop_named_processes applicationlauncher
+			wait_for_named_processes_to_exit applicationlauncher || true
+		}
 	fi
-	stop_named_processes applicationlauncher
-	wait_for_named_processes_to_exit applicationlauncher || {
-		force_stop_named_processes applicationlauncher
-		wait_for_named_processes_to_exit applicationlauncher || true
-	}
 
 	if systemctl --user is-active --quiet applicationlauncherd.service 2>/dev/null; then
 		systemctl --user stop applicationlauncherd.service >/dev/null 2>&1 || true
