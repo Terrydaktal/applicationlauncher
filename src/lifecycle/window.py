@@ -54,6 +54,28 @@ def scope_fingerprint(tabs):
     return worker.plan_identity(values)
 
 
+def parallel_tmux_scope(snapshot, tabs):
+    owner = snapshot.get("owner", {}).get("pid")
+    if type(owner) is not int or not 1 < owner < (1 << 31) - 1 or not tabs:
+        return None
+    sessions = set()
+    for tab in tabs:
+        program = tab["program"]
+        if program["kind"] != "tmux":
+            return None
+        server = program.get("server", {}).get("process", {}).get("pid")
+        token = program.get("session")
+        if (type(server) is not int or not 1 < server < (1 << 31) - 1
+                or not isinstance(token, str) or not token.startswith("$")
+                or not 2 <= len(token) <= 11 or not token[1:].isascii() or not token[1:].isdigit()):
+            return None
+        session = int(token[1:])
+        if not 0 <= session < (1 << 32) or token != f"${session}":
+            return None
+        sessions.add((server, session))
+    return dict(terminal_pid=owner, sessions=[list(key) for key in sorted(sessions)])
+
+
 def preserves_program(tab):
     return tab["program"]["kind"] == "tmux"
 
@@ -481,7 +503,15 @@ class WindowUpdate:
                          preserves_processes=attachment_only)
             with self.timings.span("confirmation_wait"):
                 self.remote("AwaitConfirmation", timeout=310000)
-            lock.enter_context(worker.operation_lock())
+            if self.request.get("parallel_tmux") is True:
+                scope = parallel_tmux_scope(self.snapshot, self.tabs)
+                if (not attachment_only or self.request.get("transport") != "external"
+                        or self.backend is None or self.owns_backend or not self.request.get("scope_fingerprint")
+                        or scope is None or scope != self.request.get("external", {}).get("parallel_scope")):
+                    raise worker.Refused("The independent tmux window scope changed; nothing was stopped")
+                lock.enter_context(worker.parallel_window_lock(scope))
+            else:
+                lock.enter_context(worker.operation_lock())
             with self.timings.span("revalidate", attempt=1):
                 self.revalidate()
             original_window = self.snapshot.get("window")

@@ -371,7 +371,11 @@ pub(crate) fn inspect_external_windows(
     result
 }
 
-pub(crate) fn execute_external_window(id: &str, plan: &Value) -> Result<Value, String> {
+pub(crate) fn execute_external_window(
+    id: &str,
+    plan: &Value,
+    parallel_tmux: bool,
+) -> Result<Value, String> {
     if !valid_uuid(id) {
         return Err("Invalid external terminal operation ID".into());
     }
@@ -381,6 +385,7 @@ pub(crate) fn execute_external_window(id: &str, plan: &Value) -> Result<Value, S
     }
     private_directory(&directory)?;
     let mut request = json!({"protocol":1,"transport":"external","job_id":id,"confirmed":true,
+        "parallel_tmux":parallel_tmux,
         "scope_fingerprint":plan["scope_fingerprint"],"external":plan,
         "daemon_binary":crate::tracker::tracker_binary_path()?.display().to_string()});
     let environment: serde_json::Map<String, Value> = [

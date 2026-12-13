@@ -35,11 +35,13 @@ UNDO_HISTORY = [dict(x=-150, y=80, width=520, height=440)]
 
 
 class Coordinator(unittest.TestCase):
-    def run_job(self, fault=None, application="codex", capabilities=True, external=False, timings=False, preview_scope=None, return_shell=False, resize=None):
+    def run_job(self, fault=None, application="codex", capabilities=True, external=False, timings=False, preview_scope=None, return_shell=False, parallel=None, resize=None):
         events, statuses = [], []
         saved = dict(pid=60, start=70, image=[1, 2, 3, 4], cwd="/fixture/project", executable=f"/fixture/{application}")
         record = dict(child_pid=50, foreground_pgid=50, active=True)
         program = dict(kind=application, process=saved, cwd=saved["cwd"], argv=[f"/fixture/{application}", "resume", "exact-session"], installed=saved["image"])
+        if application == "tmux":
+            program.update(server=dict(process=dict(pid=100)), session="$7")
         tab = dict(argv=program["argv"], cwd=program["cwd"], active=True, program=program, record=record)
         if return_shell:
             tab["argv"] = ["fish", "--interactive", "--init-command", "codex resume exact-session"]
@@ -130,6 +132,10 @@ class Coordinator(unittest.TestCase):
             request = dict(helper_owner=":1.2", token="private")
             if preview_scope is not None:
                 request["scope_fingerprint"] = preview_scope
+            if parallel is not None:
+                request.update(transport="external" if external else "native", parallel_tmux=True,
+                               scope_fingerprint=window.scope_fingerprint([tab]),
+                               external=dict(parallel_scope=parallel, window=dict(id="original", pid=20)))
             job = window.WindowUpdate(request, system, directory, backend=backend)
             result = job.run()
             self.assertFalse((Path(directory) / "applicationlauncher/lifecycle/builds").exists(),
@@ -276,6 +282,78 @@ class Coordinator(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("Recover", events)
         self.assertNotIn(("rolled-back-viewer", 90), events)
+
+    def test_parallel_workers_recheck_exact_session_and_terminal_before_staging(self):
+        correct = dict(terminal_pid=20, sessions=[[100, 7]])
+        result, events, _, _ = self.run_job(application="tmux", external=True, parallel=correct)
+        self.assertTrue(result["ok"], result)
+        self.assertIn("Commit", events)
+        for application, external, scope in (
+                ("tmux", True, dict(correct, sessions=[[100, 8]])),
+                ("tmux", True, dict(correct, terminal_pid=21)),
+                ("tmux", False, correct),
+                ("codex", True, correct)):
+            with self.subTest(application=application, external=external, scope=scope):
+                result, events, _, _ = self.run_job(application=application, external=external, parallel=scope)
+                self.assertFalse(result["ok"])
+                self.assertIn("scope changed", result["message"])
+                self.assertNotIn("Stage", events)
+                self.assertNotIn("stopped", events)
+
+
+class ParallelLocks(unittest.TestCase):
+    def test_four_slots_and_resource_locks_with_real_independent_processes(self):
+        child_code = """
+import json, sys
+from test_lifecycle_windows import worker
+scope = json.loads(sys.argv[1])
+try:
+    with (worker.operation_lock() if scope is None else worker.parallel_window_lock(scope)):
+        print("held", flush=True)
+        sys.stdin.readline()
+except worker.Refused as error:
+    print(str(error), flush=True)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, XDG_STATE_HOME=directory, PYTHONPATH=str(Path(__file__).resolve().parent))
+            processes = []
+            def start(pid=None, server=100, session=1):
+                scope = None if pid is None else dict(terminal_pid=pid, sessions=[[server, session]])
+                proc = subprocess.Popen([sys.executable, "-B", "-c", child_code, json.dumps(scope)],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+                processes.append(proc)
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0], "lock attempt did not report back")
+                return proc, proc.stdout.readline().strip()
+
+            def release(proc):
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+
+            try:
+                first, outcome = start(10)
+                self.assertEqual(outcome, "held")
+                self.assertIn("same terminal process or tmux session", start(10, session=2)[1])
+                self.assertIn("same terminal process or tmux session", start(11)[1])
+                self.assertIn("Another lifecycle operation", start()[1])
+                for pid, server, session in [(11, 101, 1), (12, 100, 2), (13, 100, 3)]:
+                    self.assertEqual(start(pid, server, session)[1], "held")
+                self.assertIn("Four terminal updates", start(14, session=4)[1])
+                release(first)
+                self.assertEqual(start(14, session=4)[1], "held")
+                for proc in processes:
+                    release(proc)
+                exclusive, outcome = start()
+                self.assertEqual(outcome, "held")
+                self.assertIn("Another lifecycle operation", start(10)[1])
+                release(exclusive)
+            finally:
+                for proc in processes:
+                    if proc.poll() is None:
+                        proc.terminate()
+                    proc.wait(timeout=5)
+                    proc.stdin.close()
+                    proc.stdout.close()
+
 
 class SharedAdapters(unittest.TestCase):
     def test_rollback_signals_only_the_staged_process_when_original_window_survives(self):

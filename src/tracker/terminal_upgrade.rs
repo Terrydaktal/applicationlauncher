@@ -11,6 +11,7 @@ const TERMINAL_INTERFACE: &str = "org.xfce.Terminal5";
 const UPDATE_PATH: &str = "/org/xfce/Terminal/Update";
 const UPDATE_INTERFACE: &str = "org.xfce.Terminal.Update1";
 const MAX_JOBS: usize = 16;
+const MAX_PARALLEL_WINDOWS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +62,31 @@ struct Target {
     uuid: String,
     external: Option<serde_json::Value>,
     external_job: String,
+    parallel: Option<ParallelScope>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ParallelScope {
+    terminal_pid: i32,
+    sessions: Vec<(i32, u32)>,
+}
+
+impl ParallelScope {
+    fn from_preview(row: &TerminalUpgradeWindow, plan: &serde_json::Value) -> Option<Self> {
+        let scope: Self = serde_json::from_value(plan.get("parallel_scope")?.clone()).ok()?;
+        (row.preserves_processes
+            && scope.terminal_pid > 1
+            && scope.terminal_pid == row.owner_pid
+            && !scope.sessions.is_empty()
+            && scope.sessions.len() <= 32
+            && scope.sessions.iter().all(|(server, _)| *server > 1))
+        .then_some(scope)
+    }
+
+    fn conflicts_with(&self, other: &Self) -> bool {
+        self.terminal_pid == other.terminal_pid
+            || self.sessions.iter().any(|key| other.sessions.contains(key))
+    }
 }
 
 struct Job {
@@ -293,7 +319,7 @@ fn inspect(windows: &[TrackedWindow]) -> Result<(Vec<TerminalUpgradeWindow>, Vec
     }
     let mut rows = Vec::new();
     let mut targets = Vec::new();
-    let mut compatibility = Vec::new();
+    let mut inspect_windows = Vec::new();
     for window in windows
         .iter()
         .filter(|window| window.class.to_lowercase().contains("xfce4-terminal"))
@@ -387,24 +413,37 @@ fn inspect(windows: &[TrackedWindow]) -> Result<(Vec<TerminalUpgradeWindow>, Vec
                         uuid: uuid.clone(),
                         external: None,
                         external_job: String::new(),
+                        parallel: None,
                     });
                 }
             }
         }
-        if row.status == "unsupported" {
-            compatibility.push(window.clone());
+        if row.eligible || row.status == "unsupported" {
+            inspect_windows.push(window.clone());
         }
         rows.push(row);
     }
-    if !compatibility.is_empty() {
-        match crate::lifecycle::inspect_external_windows(&compatibility) {
+    if !inspect_windows.is_empty() {
+        match crate::lifecycle::inspect_external_windows(&inspect_windows) {
             Ok(values) => {
                 for value in values
                     .as_array()
                     .ok_or("Invalid daemon-owned terminal preview")?
                 {
-                    let row: TerminalUpgradeWindow =
+                    let mut row: TerminalUpgradeWindow =
                         serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+                    let Some(original) = rows
+                        .iter_mut()
+                        .find(|original| original.window_id == row.window_id)
+                    else {
+                        continue;
+                    };
+                    let parallel = ParallelScope::from_preview(&row, &value["external"]);
+                    // The native route stays serial unless an independent tmux
+                    // scope was proven by the daemon-managed preview.
+                    if original.eligible && (!row.eligible || parallel.is_none()) {
+                        continue;
+                    }
                     if row.eligible {
                         let external = value
                             .get("external")
@@ -415,20 +454,24 @@ fn inspect(windows: &[TrackedWindow]) -> Result<(Vec<TerminalUpgradeWindow>, Vec
                             .map_err(|e| e.to_string())?
                             .trim()
                             .to_owned();
-                        targets.push(Target {
+                        let target = Target {
                             id: row.window_id.clone(),
                             owner: String::new(),
                             uuid: String::new(),
                             external: Some(external),
                             external_job,
-                        });
+                            parallel,
+                        };
+                        if let Some(native) =
+                            targets.iter_mut().find(|item| item.id == row.window_id)
+                        {
+                            *native = target;
+                            row.terminal_window_uuid = original.terminal_window_uuid.clone();
+                        } else {
+                            targets.push(target);
+                        }
                     }
-                    if let Some(original) = rows
-                        .iter_mut()
-                        .find(|original| original.window_id == row.window_id)
-                    {
-                        *original = row;
-                    }
+                    *original = row;
                 }
             }
             Err(error) => {
@@ -448,6 +491,34 @@ pub(super) struct UpgradeWork {
     targets: Vec<Target>,
 }
 
+fn next_batch<'a>(
+    pending: &mut std::iter::Peekable<impl Iterator<Item = &'a Target>>,
+) -> Vec<&'a Target> {
+    let Some(first) = pending.next() else {
+        return Vec::new();
+    };
+    let mut batch = vec![first];
+    if first.parallel.is_none() {
+        return batch;
+    }
+    while batch.len() < MAX_PARALLEL_WINDOWS
+        && pending
+            .peek()
+            .and_then(|target| target.parallel.as_ref())
+            .is_some_and(|scope| {
+                batch.iter().all(|target| {
+                    target
+                        .parallel
+                        .as_ref()
+                        .is_some_and(|other| !scope.conflicts_with(other))
+                })
+            })
+    {
+        batch.push(pending.next().unwrap());
+    }
+    batch
+}
+
 impl UpgradeWork {
     pub(super) fn window_ids(&self) -> Vec<String> {
         self.targets
@@ -457,28 +528,81 @@ impl UpgradeWork {
     }
 
     pub(super) fn run(self) {
-        for target in &self.targets {
-            let result = self.request(target);
-            let mut job = self.job.lock().unwrap();
-            if let Some(row) = job
-                .report
-                .windows
-                .iter_mut()
-                .find(|row| row.window_id == target.id)
-            {
-                match result {
-                    Ok(message) => {
-                        row.status = "restarted".into();
-                        row.message = message;
+        let mut pending = self.targets.iter().peekable();
+        while pending.peek().is_some() {
+            if self.targets.len() > 1 {
+                // The workers call back into the tracker before retiring originals.
+                // Don't stage another batch if those callbacks cannot be served.
+                let health = connection().and_then(|client| {
+                    client
+                        .call_method(
+                            Some(super::SERVICE_NAME),
+                            crate::lifecycle::PATH,
+                            Some("com.terrydaktal.ApplicationLauncher.Lifecycle1"),
+                            "GetCapabilities",
+                            &(),
+                        )
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                });
+                if let Err(error) = health {
+                    let message =
+                        format!("Not started: the lifecycle backend is unavailable ({error}).");
+                    let mut job = self.job.lock().unwrap();
+                    let remaining: HashSet<_> = pending.map(|target| target.id.as_str()).collect();
+                    for row in &mut job.report.windows {
+                        if remaining.contains(row.window_id.as_str()) {
+                            row.status = "not_started".into();
+                            row.message.clone_from(&message);
+                        }
                     }
-                    Err(message) => {
-                        row.status = "failed".into();
-                        row.message = message;
-                    }
+                    break;
                 }
+            }
+            let batch = next_batch(&mut pending);
+            if let [target] = batch.as_slice() {
+                self.complete_window(target, self.request(target, false));
+            } else {
+                let work = &self;
+                std::thread::scope(|scope| {
+                    for target in batch {
+                        if let Err(error) = std::thread::Builder::new()
+                            .name("terminal-window-update".into())
+                            .spawn_scoped(scope, move || {
+                                work.complete_window(target, work.request(target, true));
+                            })
+                        {
+                            work.complete_window(
+                                target,
+                                Err(format!("Could not start terminal update: {error}")),
+                            );
+                        }
+                    }
+                });
             }
         }
         self.finish();
+    }
+
+    fn complete_window(&self, target: &Target, result: Result<String, String>) {
+        let mut job = self.job.lock().unwrap();
+        if let Some(row) = job
+            .report
+            .windows
+            .iter_mut()
+            .find(|row| row.window_id == target.id)
+        {
+            match result {
+                Ok(message) => {
+                    row.status = "restarted".into();
+                    row.message = message;
+                }
+                Err(message) => {
+                    row.status = "failed".into();
+                    row.message = message;
+                }
+            }
+        }
     }
 
     fn finish(&self) {
@@ -498,12 +622,22 @@ impl UpgradeWork {
             .filter(|row| row.status == "restarted")
             .count();
         let failed = self.targets.is_empty() || updated != self.targets.len();
+        let not_started = results
+            .iter()
+            .filter(|row| row.status == "not_started")
+            .count();
         let message = if self.targets.len() == 1 {
             match results.first() {
                 Some(row) if !failed => row.message.clone(),
                 Some(row) => format!("Terminal update failed: {}", row.message),
                 None => "Terminal update failed: the selected window has no result".into(),
             }
+        } else if not_started > 0 {
+            format!(
+                "Updated {updated} of {} selected terminal windows; {} failed. The backend stopped responding; {not_started} not started. Review the results before retrying.",
+                self.targets.len(),
+                self.targets.len() - updated - not_started
+            )
         } else {
             format!(
                 "Updated {updated} of {} selected terminal windows; {} failed.{}",
@@ -524,9 +658,10 @@ impl UpgradeWork {
         job.report.message = message;
     }
 
-    fn request(&self, target: &Target) -> Result<String, String> {
+    fn request(&self, target: &Target, parallel: bool) -> Result<String, String> {
         if let Some(plan) = &target.external {
-            let result = crate::lifecycle::execute_external_window(&target.external_job, plan)?;
+            let result =
+                crate::lifecycle::execute_external_window(&target.external_job, plan, parallel)?;
             let message = result["message"]
                 .as_str()
                 .unwrap_or("Invalid replacement result; inspect recovery records")
@@ -634,6 +769,54 @@ fn valid_service(service: &str) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn batch_is_bounded_by_terminal_owners_sessions_and_serial_windows() {
+        let target = |id: &str, pid, sessions: &[(i32, u32)]| Target {
+            id: id.into(),
+            owner: String::new(),
+            uuid: String::new(),
+            external: None,
+            external_job: String::new(),
+            parallel: (!sessions.is_empty()).then(|| ParallelScope {
+                terminal_pid: pid,
+                sessions: sessions.to_vec(),
+            }),
+        };
+        let targets = [
+            target("a", 10, &[(100, 1), (100, 2)]),
+            target("b", 11, &[(101, 1)]),
+            target("c", 12, &[(100, 3)]),
+            target("d", 13, &[(100, 4)]),
+            target("e", 14, &[(100, 5)]),
+            target("same-owner", 14, &[(100, 6)]),
+            target("same-session", 15, &[(100, 6), (100, 7)]),
+            target("direct-app", 16, &[]),
+            target("f", 17, &[(100, 8)]),
+            target("g", 18, &[(100, 9)]),
+        ];
+        let mut pending = targets.iter().peekable();
+        let mut actual = Vec::new();
+        while pending.peek().is_some() {
+            actual.push(
+                next_batch(&mut pending)
+                    .iter()
+                    .map(|target| target.id.as_str())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            actual,
+            [
+                vec!["a", "b", "c", "d"],
+                vec!["e"],
+                vec!["same-owner"],
+                vec!["same-session"],
+                vec!["direct-app"],
+                vec!["f", "g"],
+            ]
+        );
+    }
 
     const FIXTURE_UUID: &str = "21e67a7a-6f26-47c4-9b4b-fb6e3e7776c3";
     const FIXTURE_SERVICE: &str = "org.xfce.Terminal5.Update.i21e67a7a_6f26_47c4_9b4b_fb6e3e7776c3";
@@ -803,6 +986,45 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 3);
         assert!(registry.start(&id, &[window.id], true).is_err());
         assert_eq!(requests.load(Ordering::SeqCst), 3);
+
+        // Only the terminal is on this bus, not the lifecycle backend. A bulk
+        // request must not launch a helper (and error dialog) for every window.
+        let (rows, targets) = inspect(&[TrackedWindow {
+            id: "first".into(),
+            title: "Terminal".into(),
+            class: "xfce4-terminal".into(),
+            pid: std::process::id() as i32,
+            ..Default::default()
+        }])
+        .unwrap();
+        let mut second = targets[0].clone();
+        second.id = "second".into();
+        let mut second_row = rows[0].clone();
+        second_row.window_id = second.id.clone();
+        let job = Arc::new(Mutex::new(Job {
+            created: Instant::now(),
+            report: TerminalUpgradeReport {
+                phase: TerminalUpgradePhase::Running,
+                windows: vec![rows[0].clone(), second_row],
+                ..Default::default()
+            },
+            targets: vec![],
+        }));
+        UpgradeWork {
+            job: job.clone(),
+            targets: vec![targets[0].clone(), second],
+        }
+        .run();
+        let job = job.lock().unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert!(
+            job.report
+                .windows
+                .iter()
+                .all(|row| row.status == "not_started")
+        );
+        assert!(job.report.message.contains("0 failed"));
+        assert!(job.report.message.contains("2 not started"));
     }
 
     #[test]
@@ -854,6 +1076,7 @@ mod tests {
                     uuid: String::new(),
                     external: None,
                     external_job: String::new(),
+                    parallel: None,
                 })
                 .collect();
             let job = Arc::new(Mutex::new(Job {

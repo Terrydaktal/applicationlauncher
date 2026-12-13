@@ -107,12 +107,38 @@ def lifecycle_lock_file(name):
 
 
 @contextmanager
-def operation_lock():
+def operation_lock(*, shared=False):
     with lifecycle_lock_file("operation.lock") as descriptor:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise Refused("Another lifecycle operation is in progress; nothing was stopped") from error
+        yield
+
+
+@contextmanager
+def parallel_window_lock(scope):
+    with operation_lock(shared=True), lifecycle_lock_file("parallel-windows.lock") as descriptor:
+        # Separate byte ranges for four slots, terminal PIDs, and tmux
+        # server-PID/session-ID pairs. Closing this descriptor releases them all.
+        def lock(offset):
+            fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset)
+
+        for slot in range(4):
+            try:
+                lock(slot)
+                break
+            except BlockingIOError:
+                continue
+        else:
+            raise Refused("Four terminal updates are already in progress; nothing was stopped")
+        try:
+            lock(4 + scope["terminal_pid"])
+            for server, session in scope["sessions"]:
+                lock((server << 32) | session)
+        except BlockingIOError as error:
+            raise Refused("The same terminal process or tmux session is already updating; nothing was stopped") from error
         yield
 
 

@@ -637,7 +637,9 @@ because the terminal update only reconnects the client. If a window is
 running something the preview cannot safely restart, the entire window
 is not replaced. Bulk updates let you review each window, tab, replacement
 and eligibility result, choose which eligible windows to update, refresh
-the preview, and confirm interruption.
+the preview, and confirm interruption. Up to four verified tmux-only windows
+can update together when they do not share a terminal process or tmux session.
+Direct application restarts stay serial, and tmux server updates are exclusive.
 
 With native holds, the old terminal can remain until replacement identities
 verify. On the compatibility path, a replacement is staged and positioned

@@ -74,7 +74,7 @@ fn lifecycle_protocol_requires_bounded_operation_ids_and_explicit_native_scopes(
     assert_eq!(value["application_adapters"], 1);
     assert_eq!(value["external_terminal_replacement"], 1);
     for id in ["", "../escape", "not-a-uuid"] {
-        assert!(execute_external_window(id, &json!({})).is_err());
+        assert!(execute_external_window(id, &json!({}), false).is_err());
     }
 }
 

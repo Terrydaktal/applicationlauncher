@@ -17,7 +17,7 @@ import uuid
 
 import lifecycle_worker as worker
 import lifecycle_timing as update_timing
-from lifecycle_window import WindowUpdate, atomic_record, preserves_program, scope_fingerprint
+from lifecycle_window import WindowUpdate, atomic_record, parallel_tmux_scope, preserves_program, scope_fingerprint
 
 PLACEMENT_INTERFACE = "com.terrydaktal.ApplicationLauncher.Placement1"
 PLACEMENT_XML = f"""<node><interface name='{PLACEMENT_INTERFACE}'>
@@ -269,7 +269,8 @@ def inspect(windows, system):
                     status="ready", message="Daemon-managed replacement; the old terminal needs no updater API")
                 row["external"] = dict(window=dict(id=window["id"], pid=window["pid"], title=window["title"]),
                     owner=snapshot["owner"], records=snapshot["records"], binary=snapshot["binary"], installed=snapshot["installed"],
-                    window_state=snapshot["window"], scope_fingerprint=scope_fingerprint(tabs), display_environment=snapshot["display_environment"])
+                    window_state=snapshot["window"], scope_fingerprint=scope_fingerprint(tabs), display_environment=snapshot["display_environment"],
+                    parallel_scope=parallel_tmux_scope(snapshot, tabs))
             except Exception as error:
                 row["message"] = str(error)
                 if "already runs the current" in str(error): row["status"] = "up_to_date"
