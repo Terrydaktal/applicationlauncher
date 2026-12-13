@@ -14,6 +14,7 @@ mod view;
 #[cfg(test)]
 mod window_branding_tests;
 mod window_list;
+mod window_scroll;
 mod window_size;
 use eframe::egui;
 pub(crate) use helpers::{
@@ -405,6 +406,7 @@ pub(crate) struct App {
     window_feed_inbox: Arc<std::sync::Mutex<Option<Vec<WindowFeedEvent>>>>,
     last_frame_cpu_micros: Arc<AtomicU32>,
     ime_input_filter: input::ImeInputFilter,
+    window_scroll: window_scroll::WindowScroll,
     audio_inbox: Arc<AudioInbox>,
     firefox_audio_inbox: Arc<FirefoxAudioInbox>,
     firefox_audio_processes: Arc<Vec<FirefoxAudioProcess>>,
@@ -955,6 +957,7 @@ impl App {
             window_feed_inbox,
             last_frame_cpu_micros,
             ime_input_filter: input::ImeInputFilter::default(),
+            window_scroll: window_scroll::WindowScroll::default(),
             audio_inbox,
             firefox_audio_inbox,
             firefox_audio_processes: Arc::default(),

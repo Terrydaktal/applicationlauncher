@@ -581,15 +581,19 @@ let app = &filtered_apps[index].0;
                             LauncherMode::Apps => self.app_scroll_sensitivity,
                             LauncherMode::Windows => self.win_scroll_sensitivity,
                         };
-                        egui::ScrollArea::vertical()
+                        let mut list = egui::ScrollArea::vertical()
                             .wheel_scroll_multiplier(egui::vec2(1.0, sensitivity))
                             .auto_shrink([false, true])
                             .id_salt(match self.mode {
                                 LauncherMode::Apps => "apps_main_list_scroll",
                                 LauncherMode::Windows => "windows_main_list_scroll",
-	                            })
-                            .max_height(list_height)
-                            .show_viewport(ui, |ui, viewport| {
+                            })
+                            .max_height(list_height);
+                        if self.mode == LauncherMode::Windows {
+                            let interrupt = scroll_to_selected || search_query_changed || modal_open;
+                            list = self.window_scroll.animate(ctx, list, interrupt);
+                        }
+                        let output = list.show_viewport(ui, |ui, viewport| {
                                     if self.mode == LauncherMode::Apps {
                                         helpers::application_scroll_content(ui, viewport);
                                     }
@@ -620,6 +624,7 @@ return;
                                     ui.spacing_mut().item_spacing = previous_item_spacing;
 			                            });
                         if self.mode == LauncherMode::Windows {
+                            self.window_scroll.record(ui, &output);
                             self.rendered_window_row_centers = rendered_window_row_centers;
                         } else {
                             self.rendered_window_row_centers.clear();

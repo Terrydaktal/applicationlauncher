@@ -121,11 +121,13 @@ pub(super) fn search_bar(
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        applicationlauncher::observe! { applicationlauncher::observability::sample_gui_frame(input); }
         if !self.info_only_host.enabled && input.viewport_id == egui::ViewportId::ROOT {
             self.window_size
                 .observe(input, ctx.zoom_factor(), Instant::now());
+            self.window_scroll
+                .input(ctx, input, self.win_scroll_sensitivity);
         }
-        applicationlauncher::observe! { applicationlauncher::observability::sample_gui_frame(input); }
         let ignored = self.ime_input_filter.filter(input);
         if ignored != 0 {
             applicationlauncher::observe! { applicationlauncher::observability::add(
