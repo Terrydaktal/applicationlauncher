@@ -3481,6 +3481,7 @@ mod tests {
     #[test]
     fn terminal_metadata_matches_a_unique_raw_window_title() {
         let mut fish = terminal_record("tab-fish", "window-fish", "~ - Terminal", "/dev/pts/19");
+        fish.terminal_pid = 10;
         fish.child_pid = 4152349;
         fish.foreground_pid = 4152349;
         let mut chatgpt = terminal_record(
@@ -3489,11 +3490,12 @@ mod tests {
             "npm run build - Terminal",
             "/dev/pts/17",
         );
+        chatgpt.terminal_pid = 10;
         chatgpt.child_pid = 4096357;
         chatgpt.foreground_pid = 4097817;
         let records = vec![fish, chatgpt];
 
-        let matched = terminal_record_for_window_title("~ - Terminal", &records).unwrap();
+        let matched = terminal_record_for_window_title(10, "~ - Terminal", &records).unwrap();
         assert_eq!(matched.tab_uuid, "tab-fish");
         assert_eq!(matched.foreground_pid, 4152349);
     }
@@ -3501,6 +3503,7 @@ mod tests {
     #[test]
     fn terminal_metadata_matches_blank_dynamic_title_spacing_variants() {
         let mut nvtop = terminal_record("tab-nvtop", "window-nvtop", " - Terminal", "/dev/pts/31");
+        nvtop.terminal_pid = 10;
         nvtop.child_pid = 2816861;
         nvtop.foreground_pid = 2816861;
 
@@ -3509,7 +3512,7 @@ mod tests {
             normalize_window_sort_title(&nvtop.window_title)
         );
         let records = [nvtop];
-        let matched = terminal_record_for_window_title("- Terminal", &records).unwrap();
+        let matched = terminal_record_for_window_title(10, "- Terminal", &records).unwrap();
         assert_eq!(matched.tab_uuid, "tab-nvtop");
         assert_eq!(matched.foreground_pid, 2816861);
         assert_eq!(
@@ -3527,11 +3530,13 @@ mod tests {
     #[test]
     fn terminal_metadata_does_not_guess_between_duplicate_titles() {
         let mut first = terminal_record("tab-a", "window-a", "~ - Terminal", "/dev/pts/19");
+        first.terminal_pid = 10;
         first.child_pid = 100;
         let mut second = terminal_record("tab-b", "window-b", "~ - Terminal", "/dev/pts/20");
+        second.terminal_pid = 10;
         second.child_pid = 200;
 
-        assert!(terminal_record_for_window_title("~ - Terminal", &[first, second]).is_none());
+        assert!(terminal_record_for_window(10, "~ - Terminal", &[first, second]).is_none());
     }
 
     #[test]
@@ -3544,7 +3549,10 @@ mod tests {
         nvtop.child_pid = 200;
         let records = [htop, nvtop];
 
-        assert!(terminal_record_for_window_title("Terminal", &records).is_none());
+        // A replacement may appear before the D-Bus cache includes it.
+        // Its predecessor's identical caption cannot identify the new client.
+        assert!(terminal_record_for_window(20, "Terminal", &records[..1]).is_none());
+        assert!(terminal_record_for_window_title(20, "Terminal", &records[..1]).is_none());
         assert_eq!(
             terminal_record_for_window(20, "Terminal", &records)
                 .map(|record| record.tab_uuid.as_str()),
@@ -5181,6 +5189,49 @@ mod tests {
         assert_eq!(projected.len(), "GIMP — İmage".chars().count());
         assert_eq!(projected, "gimp -  mage");
         assert!(search_queries("mpv").is_some());
+    }
+
+    #[test]
+    fn searching_pi_finds_native_terminal_captions_without_a_pane_overlay() {
+        let windows: Vec<_> = [
+            (
+                "girls",
+                "xfce4-terminal",
+                "tmux: girls - \u{03c0}\u{0336} - ~/tasks/girls - Terminal",
+            ),
+            (
+                "direct",
+                "xfce4-terminal",
+                "Terminal - \u{03c0} - ~/tasks/chat",
+            ),
+            ("math", "firefox", "\u{03c0} - Geometry"),
+            ("fish", "xfce4-terminal", "fish - \u{03c0} - Terminal"),
+        ]
+        .into_iter()
+        .map(|(id, class, title)| {
+            let mut window = test_window_info(title);
+            window.id = id.into();
+            window.class = class.into();
+            window.active_process = Some("bash".into());
+            window.cwd_path = None;
+            window.command_line = None;
+            window.command_summary = None;
+            window
+        })
+        .collect();
+        let documents: Vec<_> = windows.iter().map(window_search_document).collect();
+        let (base, typo) = search_queries("pi").unwrap();
+        let matches =
+            ranked_window_matches(&windows, &documents, &base, &typo, None, false, |_| true);
+        assert_eq!(matches.len(), 2);
+        for item in &matches {
+            assert!(matches!(item.window.id.as_str(), "girls" | "direct"));
+            assert!(
+                item.highlight_segments.iter().any(|&(start, end, exact)| {
+                    exact && &item.display_title[start..end] == "pi"
+                })
+            );
+        }
     }
 
     #[test]

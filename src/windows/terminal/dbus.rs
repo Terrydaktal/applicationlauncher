@@ -1,45 +1,38 @@
 pub(crate) use applicationlauncher::terminal_dbus::{
     fetch_terminal_dbus_records, parse_terminal_dbus_records, terminal_dbus_service_names,
 };
+fn active_owner_tabs(
+    terminal_pid: i32,
+    records: &[TerminalDbusRecord],
+) -> impl Iterator<Item = &TerminalDbusRecord> {
+    records.iter().filter(move |record| {
+        terminal_pid > 0
+            && record.terminal_pid == terminal_pid as u32
+            && record.active
+            && (record.child_pid > 0 || record.foreground_pid > 0)
+    })
+}
+
 pub(crate) fn terminal_record_for_window<'a>(
     terminal_pid: i32,
     raw_title: &str,
     records: &'a [TerminalDbusRecord],
 ) -> Option<&'a TerminalDbusRecord> {
-    if let Ok(terminal_pid) = u32::try_from(terminal_pid) {
-        let process_records = records
-            .iter()
-            .filter(|record| {
-                record.active
-                    && record.terminal_pid == terminal_pid
-                    && (record.child_pid > 0 || record.foreground_pid > 0)
-            })
-            .collect::<Vec<_>>();
-        if process_records.len() == 1 {
-            return process_records.into_iter().next();
-        }
-
-        if let Ok(matched) = unique_titled_tab(
-            process_records,
-            |record| record,
-            raw_title,
-            normalize_window_sort_title,
-        ) {
-            return Some(matched);
-        }
+    let mut tabs = active_owner_tabs(terminal_pid, records);
+    let first = tabs.next()?;
+    if tabs.next().is_none() {
+        return Some(first);
     }
-
-    terminal_record_for_window_title(raw_title, records)
+    terminal_record_for_window_title(terminal_pid, raw_title, records)
 }
 
 pub(crate) fn terminal_record_for_window_title<'a>(
+    terminal_pid: i32,
     raw_title: &str,
     records: &'a [TerminalDbusRecord],
 ) -> Option<&'a TerminalDbusRecord> {
     unique_titled_tab(
-        records
-            .iter()
-            .filter(|record| record.child_pid > 0 || record.foreground_pid > 0),
+        active_owner_tabs(terminal_pid, records),
         |record| record,
         raw_title,
         normalize_window_sort_title,

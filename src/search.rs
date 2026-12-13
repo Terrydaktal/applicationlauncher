@@ -383,12 +383,18 @@ pub(crate) fn window_search_values(win: &WindowInfo) -> Vec<(u8, String)> {
 
     let mut owned_values = Vec::new();
     owned_values.push((0, win.title.clone()));
+    if let Some(pane_title) = crate::windows::terminal::compact_tmux_search_title(win) {
+        owned_values.push((0, pane_title));
+    }
     owned_values.push((1, app_key.clone()));
     if !win.class.eq_ignore_ascii_case(&app_key) {
         owned_values.push((2, win.class.clone()));
     }
     if let Some(value) = win.active_process.clone() {
         owned_values.push((3, value));
+    }
+    if let Some(alias) = pi_search_alias(win) {
+        owned_values.push((3, alias.into()));
     }
     if let Some(value) = win.command_summary.clone() {
         owned_values.push((4, value));
@@ -404,6 +410,23 @@ pub(crate) fn window_search_values(win: &WindowInfo) -> Vec<(u8, String)> {
     }
 
     dedup_search_values(owned_values)
+}
+
+fn pi_search_alias(win: &WindowInfo) -> Option<&'static str> {
+    let caption = win
+        .tmux_pane
+        .as_ref()
+        .map_or(win.raw_title.as_str(), |pane| pane.title.as_str());
+    // Search strips non-ASCII glyphs. Only index this alias when the glyph is
+    // the terminal's program marker, not when it occurs in an arbitrary title.
+    (caption.contains('\u{03c0}')
+        && !win
+            .active_process
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("pi"))
+        && is_terminal_class(&win.class.to_ascii_lowercase())
+        && has_pi_terminal_caption(caption))
+    .then_some("pi")
 }
 pub(crate) fn pinned_app_position(pinned_apps: &[PathBuf], app: &AppInfo) -> usize {
     pinned_apps
@@ -494,6 +517,11 @@ pub(crate) fn window_search_metadata_suffix(win: &WindowInfo) -> String {
         push_unique_metadata_part(&mut parts, &mut seen, Some(win.class.clone()));
     }
     push_unique_metadata_part(&mut parts, &mut seen, win.active_process.clone());
+    push_unique_metadata_part(
+        &mut parts,
+        &mut seen,
+        pi_search_alias(win).map(str::to_owned),
+    );
     push_unique_metadata_part(&mut parts, &mut seen, win.command_summary.clone());
     push_unique_metadata_part(&mut parts, &mut seen, win.command_line.clone());
     push_unique_metadata_part(&mut parts, &mut seen, exe_basename);
@@ -652,7 +680,10 @@ pub(crate) fn duplicate_window_group_key(win: &WindowInfo) -> Option<(String, St
 }
 
 pub(crate) fn window_requires_attention(win: &WindowInfo) -> bool {
-    win.demands_attention || win.title.to_lowercase().contains("action required")
+    win.demands_attention
+        || win.title.to_lowercase().contains("action required")
+        || crate::windows::terminal::compact_tmux_search_title(win)
+            .is_some_and(|title| title.to_lowercase().contains("action required"))
 }
 
 pub(crate) fn is_braille_spinner_char(ch: char) -> bool {
@@ -663,7 +694,14 @@ pub(crate) fn window_search_metadata_equal(left: &WindowInfo, right: &WindowInfo
     let titles_match = left.title == right.title
         || normalize_window_identity_title(&left.title)
             == normalize_window_identity_title(&right.title);
-    if !titles_match {
+    if !titles_match || pi_search_alias(left) != pi_search_alias(right) {
+        return false;
+    }
+    let search_title = |window: &WindowInfo| {
+        crate::windows::terminal::compact_tmux_search_title(window)
+            .map(|title| normalize_window_identity_title(&title))
+    };
+    if search_title(left) != search_title(right) {
         return false;
     }
 

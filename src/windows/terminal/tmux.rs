@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use applicationlauncher::tracker::{LiveTmuxPane, LiveTmuxReader};
 use eframe::egui;
 
+use super::titles::{compact_tmux_caption_app, is_tmux_chat_path};
 use crate::models::{ProcessChainEntry, WindowInfo};
 use crate::windows::{
     display_path, is_codex_process, is_configured_codex_title, is_terminal_class,
@@ -43,27 +44,12 @@ impl TmuxWindowMetadata {
         if window.pid != self.owner_pid || !is_terminal_class(&window.class.to_lowercase()) {
             return;
         }
-        let parent = terminal_parent_program(&self.pane.process_name, &self.chain);
-        let cwd = display_path(&self.pane.cwd);
-        let mut title = if is_codex_process(&self.pane.process_name)
-            || parent == Some("codex")
-            || is_configured_codex_title(&self.pane.title)
+        window.title = if is_compact_chat_title(&self.pane.session.session_name, &window.raw_title)
         {
-            tmux_codex_display_title(&self.pane.title, &cwd)
+            window.raw_title.clone()
         } else {
-            terminal_display_title(
-                &self.pane.title,
-                &self.pane.process_name,
-                self.command_summary.as_deref(),
-                Some(&cwd),
-                parent,
-            )
+            detailed_title(&self.pane, &self.chain, self.command_summary.as_deref())
         };
-        // Match tmux's desktop-title separator conversion without changing the pane title.
-        if title.contains(" | ") {
-            title = title.replace(" | ", " - ");
-        }
-        window.title = format!("tmux: {} - {title}", self.pane.session.session_name);
         window.active_process = Some(self.pane.process_name.clone());
         window.cwd_path = Some(self.pane.cwd.clone());
         window.command_line = self.command_line.clone();
@@ -72,6 +58,48 @@ impl TmuxWindowMetadata {
         window.icon_path = self.icon_path.clone();
         window.tmux_pane = Some(self.pane.clone());
     }
+}
+
+fn is_compact_chat_title(session: &str, caption: &str) -> bool {
+    let Some((directory, app)) = session.rsplit_once('-') else {
+        return false;
+    };
+    is_tmux_chat_path(directory)
+        && matches!(app, "codex" | "agy" | "pi")
+        && compact_tmux_caption_app(caption).is_some()
+}
+
+fn detailed_title(
+    pane: &LiveTmuxPane,
+    chain: &[ProcessChainEntry],
+    summary: Option<&str>,
+) -> String {
+    let parent = terminal_parent_program(&pane.process_name, chain);
+    let cwd = display_path(&pane.cwd);
+    let mut title = if is_codex_process(&pane.process_name)
+        || parent == Some("codex")
+        || is_configured_codex_title(&pane.title)
+    {
+        tmux_codex_display_title(&pane.title, &cwd)
+    } else {
+        terminal_display_title(&pane.title, &pane.process_name, summary, Some(&cwd), parent)
+    };
+    // Match tmux's desktop-title separator conversion without changing the pane title.
+    if title.contains(" | ") {
+        title = title.replace(" | ", " - ");
+    }
+    format!("tmux: {} - {title}", pane.session.session_name)
+}
+
+pub(crate) fn compact_tmux_search_title(window: &WindowInfo) -> Option<String> {
+    let pane = window.tmux_pane.as_ref()?;
+    is_compact_chat_title(&pane.session.session_name, &window.raw_title).then(|| {
+        detailed_title(
+            pane,
+            &window.process_chain,
+            window.command_summary.as_deref(),
+        )
+    })
 }
 
 #[derive(Default)]
@@ -318,12 +346,17 @@ fn client_for_target(
             .clone()
     };
     let root = read(target.root_pid)?;
-    let foreground = read(root.foreground_process_group)?;
-    if !foreground.name.starts_with("tmux")
-        || !crate::windows::is_terminal_foreground_process(&foreground, &root)
-    {
-        return None;
-    }
+    // A relaunched Fish can lead the foreground group while its tmux child
+    // uses that same group. The known client still needs the live PTY checks.
+    let foreground = [Some(root.foreground_process_group), target.client_pid]
+        .into_iter()
+        .flatten()
+        .filter_map(&mut read)
+        .find(|candidate| {
+            candidate.name.starts_with("tmux")
+                && !candidate.name.contains("server")
+                && crate::windows::is_terminal_foreground_process(candidate, &root)
+        })?;
     let owner = target.owner_pid?;
     let mut pid = foreground.pid;
     let mut visited = HashSet::new();
@@ -337,6 +370,16 @@ fn client_for_target(
         pid = read(pid)?.ppid;
     }
     None
+}
+
+pub(crate) fn capture_window_pane(window: &WindowInfo) -> Option<TmuxWindowMetadata> {
+    if window.tmux_pane.is_some() {
+        return None;
+    }
+    let target = target_for_window(window)?;
+    let pid = client_for_target(&target, &mut HashMap::new())?;
+    let pane = LiveTmuxReader::default().capture(&[pid]).remove(&pid)??;
+    Some(pane_metadata(&target, &pane, "breeze-dark"))
 }
 
 fn same_process_context(old: &LiveTmuxPane, new: &LiveTmuxPane) -> bool {
@@ -451,6 +494,100 @@ mod tests {
     }
 
     #[test]
+    fn generated_sessions_keep_the_exact_xfce_caption_and_pane_metadata() {
+        for (session, caption) in [
+            (
+                "~/Dev/netmgr-codex",
+                "tmux - c\u{0336}o\u{0336}d\u{0336}e\u{0336}x\u{0336} - ~/Dev/netmgr - Terminal",
+            ),
+            (
+                "~/tasks/phone-management-agy",
+                "tmux - a\u{0335}g\u{0335}y\u{0335} - ~/tasks/phone-management - T\u{0336}erminal",
+            ),
+            (
+                "/tasks/diet-pi",
+                "tmux - \u{03c0}\u{0336} - /tasks/diet - Terminal",
+            ),
+            (
+                "/tasks/diet-pi",
+                "tmux - pi - cachyos - /tasks/diet - Terminal",
+            ),
+            ("~-codex", "tmux - codex - ~ - Terminal"),
+            ("~/project-codex", "tmux - fish - ~/project - Terminal"),
+            ("~/project-agy", "tmux - bash - ~/project - Terminal"),
+            ("~/project-pi", "tmux - htop - ~/project - Terminal"),
+            ("~/project-codex", "tmux - agy - ~/project - Terminal"),
+        ] {
+            let mut window = window();
+            window.raw_title = caption.into();
+            assert_eq!(
+                terminal_display_title(caption, "tmux: client", None, Some("~"), None),
+                caption,
+            );
+            let mut tmux = metadata();
+            tmux.pane.session.session_name = session.into();
+            tmux.apply(&mut window);
+            assert_eq!(window.title, caption);
+            assert_eq!(window.raw_title, caption);
+            assert_eq!(window.tmux_pane.as_ref(), Some(&tmux.pane));
+            assert_eq!(window.command_summary, tmux.command_summary);
+        }
+    }
+
+    #[test]
+    fn manual_sessions_and_noncompact_captions_still_use_the_detailed_formatter() {
+        for (session, caption) in [
+            ("diet-codex", "tmux - codex - /tasks/diet - Terminal"),
+            ("/tasks/diet-codex", "tmux - pi - not-a-path - Terminal"),
+            (
+                "/tasks/diet-codex",
+                "tmux: /tasks/diet-codex - Previous title",
+            ),
+        ] {
+            let mut window = window();
+            window.raw_title = caption.into();
+            let mut tmux = metadata();
+            tmux.pane.session.session_name = session.into();
+            tmux.apply(&mut window);
+            assert_eq!(
+                window.title,
+                format!("tmux: {session} - codex: \u{280b} /tasks/diet - Terminal")
+            );
+            assert!(compact_tmux_search_title(&window).is_none());
+        }
+    }
+
+    #[test]
+    fn compact_caption_keeps_the_task_searchable_and_attention_live() {
+        let mut window = window();
+        window.raw_title =
+            "tmux - c\u{0336}o\u{0336}d\u{0336}e\u{0336}x\u{0336} - /tasks/diet - Terminal".into();
+        let mut tmux = metadata();
+        tmux.pane.session.session_name = "/tasks/diet-codex".into();
+        tmux.pane.title = "[ ! ] Action Required - Snapshot reconciliation".into();
+        tmux.apply(&mut window);
+        assert_eq!(window.title, window.raw_title);
+        assert!(crate::search::window_requires_attention(&window));
+        let document = crate::search::window_search_document(&window);
+        let query =
+            fuzzy_rank::fields::fuzzy::MetadataQuery::new("Snapshot reconciliation").unwrap();
+        assert!(
+            query
+                .search_rank_prepared(document.candidate(0.0))
+                .is_some()
+        );
+
+        let mut updated = window.clone();
+        tmux.pane.title = "Another task".into();
+        tmux.apply(&mut updated);
+        assert_eq!(window.title, updated.title);
+        assert!(!crate::search::window_search_metadata_equal(
+            &window, &updated
+        ));
+        assert!(!crate::search::window_requires_attention(&updated));
+    }
+
+    #[test]
     fn pi_panes_normalize_the_program_glyph_without_losing_strikethrough_or_spinner() {
         for mark in ['\u{0335}', '\u{0336}'] {
             let mut window = window();
@@ -474,6 +611,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn searching_pi_tracks_the_caption_even_when_a_wrapper_owns_the_foreground() {
+        let mut window = window();
+        window.raw_title = "tmux: girls - \u{03c0}\u{0336} - ~/tasks/girls - Terminal".into();
+        let mut metadata = metadata();
+        metadata.pane.session.session_name = "girls".into();
+        metadata.pane.process_name = "bash".into();
+        metadata.pane.cwd = "/tasks/girls".into();
+        metadata.pane.title = "\u{03c0}\u{0336} - ~/tasks/girls".into();
+        metadata.chain.clear();
+        metadata.command_line = Some("bash launcher".into());
+        metadata.command_summary = Some("bash launcher".into());
+        metadata.apply(&mut window);
+        let (query, _) = crate::search::search_queries("pi").unwrap();
+        let rank = |window| {
+            crate::search::search_rank_for_values(
+                &query,
+                &crate::search::window_search_values(window),
+            )
+        };
+        assert_eq!(window.active_process.as_deref(), Some("bash"));
+        assert!(rank(&window).is_some());
+
+        let mut next = window.clone();
+        next.tmux_pane.as_mut().unwrap().title = "bash ~/tasks/girls".into();
+        assert!(rank(&next).is_none());
+        assert!(!crate::search::window_search_metadata_equal(&window, &next));
     }
 
     #[test]
@@ -725,6 +891,47 @@ mod tests {
     }
 
     #[test]
+    fn monitor_resolves_a_tmux_client_in_its_foreground_shells_group() {
+        use crate::windows::process::{ProcessStat, parse_proc_stat};
+        let stat = |line: &str| parse_proc_stat(line).unwrap();
+        let mut window = window();
+        window.process_chain.push(ProcessChainEntry {
+            pid: 90,
+            name: "fish".into(),
+            exe_path: None,
+        });
+        let target = target_for_window(&window).unwrap();
+        let mut stats = HashMap::from([
+            (90, Some(stat("90 (fish) S 100 90 90 123 90"))),
+            (101, Some(stat("101 (tmux: client) S 90 90 90 123 90"))),
+        ]);
+        assert_eq!(client_for_target(&target, &mut stats), Some(101));
+
+        let client = stats[&101].clone().unwrap();
+        for changed in [
+            ProcessStat {
+                process_group: 101,
+                ..client.clone()
+            },
+            ProcessStat {
+                tty: 321,
+                ..client.clone()
+            },
+            ProcessStat {
+                ppid: 1,
+                ..client.clone()
+            },
+            ProcessStat {
+                name: "tmux: server".into(),
+                ..client.clone()
+            },
+        ] {
+            stats.insert(101, Some(changed));
+            assert_eq!(client_for_target(&target, &mut stats), None);
+        }
+    }
+
+    #[test]
     fn monitoring_keeps_the_outer_shell_across_pane_overlays_and_temporary_failure() {
         let mut window = window();
         window.process_chain.push(ProcessChainEntry {
@@ -760,11 +967,19 @@ mod tests {
             .windows()
             .unwrap();
         let (children, names, parents) = crate::windows::get_process_tree();
+        let records = applicationlauncher::terminal_dbus::fetch_terminal_dbus_records().unwrap();
         let mut icons = HashMap::new();
         let windows: Vec<_> = tracked
             .into_iter()
             .filter(|window| pids.contains(&window.pid))
             .map(|window| {
+                // During replacement the metadata cache can still contain a
+                // second viewer with this caption but not the new owner.
+                let stale: Vec<_> = records
+                    .iter()
+                    .filter(|record| record.terminal_pid != window.pid as u32)
+                    .cloned()
+                    .collect();
                 crate::windows::build_window_info(
                     window.id,
                     window.title,
@@ -778,13 +993,48 @@ mod tests {
                     &children,
                     &names,
                     &parents,
-                    &[],
+                    &stale,
                 )
                 .unwrap()
             })
             .collect();
         assert_eq!(windows.len(), pids.len());
-        let mut monitor = TmuxMonitor::new(egui::Context::default(), "breeze-dark".into());
+        let ctx = egui::Context::default();
+        for window in &windows {
+            assert!(window.tmux_pane.is_none());
+            let mut lookup = crate::windows::WindowProcessTreeLookup::start(
+                window.clone(),
+                ctx.clone(),
+                egui::ViewportId::ROOT,
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while lookup.result.is_none() {
+                assert!(Instant::now() < deadline, "Show Info capture timed out");
+                std::thread::sleep(Duration::from_millis(20));
+                lookup.poll();
+            }
+            let mut resolved = window.clone();
+            lookup.apply_captured_pane(&mut resolved);
+            let pane = resolved
+                .tmux_pane
+                .as_ref()
+                .expect("Show Info lost the pane");
+            assert!(
+                lookup.matches(&crate::windows::WindowProcessTreeTarget::for_window(
+                    &resolved
+                ))
+            );
+            let snapshot = lookup.result.as_ref().unwrap();
+            for pid in [
+                pane.client_pid,
+                pane.session.server_pid,
+                pane.pane_pid,
+                pane.process_pid,
+            ] {
+                assert!(snapshot.nodes.iter().any(|node| node.identity.pid == pid));
+            }
+        }
+        let mut monitor = TmuxMonitor::new(ctx, "breeze-dark".into());
         monitor.sync_windows(&windows);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {

@@ -236,9 +236,13 @@ impl WindowInfoPopup {
         viewport: egui::ViewportId,
         current: &WindowInfo,
     ) {
+        let mut current = current.clone();
+        if let Some(lookup) = &self.lookup {
+            lookup.apply_captured_pane(&mut current);
+        }
         let title_changed =
             self.window.title != current.title || self.window.raw_title != current.raw_title;
-        self.window = current.clone();
+        self.window = current;
         if title_changed {
             // Deferred native windows do not repaint when their parent receives a title frame.
             ctx.request_repaint_of(viewport);
@@ -292,13 +296,13 @@ impl WindowInfoPopup {
         }
         let target = WindowProcessTreeTarget::for_window(&self.window);
         let lookup = self.refresh_lookup.get_or_insert_with(|| {
-            WindowProcessTreeLookup::start(target.clone(), ctx.clone(), viewport)
+            WindowProcessTreeLookup::start(self.window.clone(), ctx.clone(), viewport)
         });
         lookup.poll();
         if lookup.result.is_none() {
             return;
         }
-        if lookup.target != target {
+        if !lookup.matches(&target) {
             self.refresh_lookup = None;
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             return;
@@ -806,7 +810,7 @@ impl App {
             .as_ref()
             .filter(|lookup| {
                 popup.updated_process.is_some()
-                    || lookup.target == WindowProcessTreeTarget::for_window(window_info)
+                    || lookup.matches(&WindowProcessTreeTarget::for_window(window_info))
             })
             .and_then(|lookup| lookup.result.as_ref());
         let mut details_ready = snapshot.is_some();
@@ -1156,6 +1160,7 @@ impl App {
                     }
                     if let Some(lookup) = state.lookup.as_mut() {
                         lookup.poll();
+                        lookup.apply_captured_pane(&mut state.window);
                     }
                     state
                         .versions
@@ -1163,10 +1168,9 @@ impl App {
                     state.poll_updated_process(ctx, popup.id);
                     let target = WindowProcessTreeTarget::for_window(&state.window);
                     if state.updated_process.is_none()
-                        && state
-                            .lookup
-                            .as_ref()
-                            .is_none_or(|lookup| lookup.target != target && lookup.result.is_some())
+                        && state.lookup.as_ref().is_none_or(|lookup| {
+                            !lookup.matches(&target) && lookup.result.is_some()
+                        })
                     {
                         if state.lookup.is_some()
                             && let Some(cache) = &state.versions
@@ -1174,7 +1178,7 @@ impl App {
                             cache.reset();
                         }
                         state.lookup = Some(WindowProcessTreeLookup::start(
-                            target,
+                            state.window.clone(),
                             ctx.clone(),
                             popup.id,
                         ));

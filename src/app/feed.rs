@@ -730,8 +730,12 @@ impl App {
                                 && is_terminal_class(&window.class.to_lowercase())
                         });
                     needs_terminal_metadata_refresh |= terminal_payload
-                        && terminal_record_for_window_title(&payload.title, &terminal_records)
-                            .is_none();
+                        && terminal_record_for_window_title(
+                            payload.pid,
+                            &payload.title,
+                            &terminal_records,
+                        )
+                        .is_none();
                     if let Some(mut window) = window_info_from_kwin_payload(
                         payload,
                         &theme,

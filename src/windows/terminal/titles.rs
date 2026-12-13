@@ -130,6 +130,52 @@ fn is_pi_title_marker(value: &str) -> bool {
         || unstyled_title_characters(value).eq("\u{03c0}".chars())
 }
 
+pub(super) fn is_tmux_chat_path(path: &str) -> bool {
+    path == "~" || path.starts_with("~/") || path.starts_with('/')
+}
+
+pub(super) fn compact_tmux_caption_app(raw_title: &str) -> Option<&str> {
+    let (caption, _, _) = split_terminal_title_marker(raw_title.strip_prefix("tmux - ")?);
+    let (label, context) = caption.split_once(" - ")?;
+    // Older tmux configs can supply a host between the app and the path.
+    if !is_tmux_chat_path(context)
+        && !context
+            .split_once(" - ")
+            .is_some_and(|(host, path)| !host.trim().is_empty() && is_tmux_chat_path(path))
+    {
+        return None;
+    }
+    if is_pi_title_marker(label) {
+        Some("pi")
+    } else {
+        ["codex", "agy"]
+            .into_iter()
+            .find(|app| unstyled_title_characters(label).eq(app.chars()))
+            .or_else(|| {
+                (!label.is_empty()
+                    && unstyled_title_characters(label)
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')))
+                .then_some(label)
+            })
+    }
+}
+
+pub(crate) fn has_pi_terminal_caption(title: &str) -> bool {
+    if compact_tmux_caption_app(title) == Some("pi") {
+        return true;
+    }
+    let (caption, _, separator) = split_terminal_title_marker(title);
+    let caption = if let Some(session) = caption.strip_prefix("tmux: ") {
+        let Some((_, caption)) = session.split_once(" - ") else {
+            return false;
+        };
+        caption
+    } else {
+        caption
+    };
+    is_pi_title_marker(caption.split(separator).next().unwrap_or_default().trim())
+}
+
 pub(crate) fn terminal_title_segments(
     dynamic_title: &str,
     proc_name: &str,
@@ -268,6 +314,10 @@ pub(crate) fn terminal_display_title(
     cwd: Option<&str>,
     parent_program: Option<&str>,
 ) -> String {
+    if compact_tmux_caption_app(raw_title).is_some() {
+        return raw_title.to_owned();
+    }
+
     let separators = [" - ", " — ", " – ", " : ", " | "];
     let raw_title = raw_title
         .trim()

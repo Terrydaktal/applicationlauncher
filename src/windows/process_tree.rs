@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use super::process::{is_shell, parse_proc_stat, process_display_name_with_image};
+use super::terminal::{TmuxWindowMetadata, capture_window_pane};
 use crate::models::{ProcessIdentity, ProcessInfoNode, ProcessTreeSnapshot, WindowInfo};
 
 const MAX_SCANNED_PROCESSES: usize = 32_768;
@@ -60,9 +61,15 @@ impl WindowProcessTreeTarget {
     }
 }
 
+struct Capture {
+    snapshot: Arc<ProcessTreeSnapshot>,
+    tmux: Option<(WindowProcessTreeTarget, TmuxWindowMetadata)>,
+}
+
 pub(crate) struct WindowProcessTreeLookup {
-    pub(crate) target: WindowProcessTreeTarget,
-    receiver: Receiver<Arc<ProcessTreeSnapshot>>,
+    target: WindowProcessTreeTarget,
+    receiver: Receiver<Capture>,
+    tmux: Option<(WindowProcessTreeTarget, TmuxWindowMetadata)>,
     pub(crate) result: Option<Arc<ProcessTreeSnapshot>>,
     image_loader_helpers: HashSet<ProcessIdentity>,
     captured_owner: Option<ProcessIdentity>,
@@ -79,6 +86,7 @@ impl WindowProcessTreeLookup {
         let mut lookup = Self {
             target,
             receiver,
+            tmux: None,
             result: None,
             image_loader_helpers: HashSet::new(),
             captured_owner: None,
@@ -89,26 +97,52 @@ impl WindowProcessTreeLookup {
     }
 
     pub(crate) fn start(
-        target: WindowProcessTreeTarget,
+        mut window: WindowInfo,
         ctx: egui::Context,
         viewport_id: egui::ViewportId,
     ) -> Self {
         let (tx, receiver) = std::sync::mpsc::sync_channel(1);
-        let request = target.clone();
+        let target = WindowProcessTreeTarget::for_window(&window);
         applicationlauncher::spawn_worker!("window-process-tree", move |worker| {
             applicationlauncher::observe! { worker.set_state("capturing"); }
-            let document = capture_snapshot(&request, Path::new("/proc"));
-            let _ = tx.send(Arc::from(document));
+            // Show Info may open before the list's live pane worker has published.
+            let tmux = capture_window_pane(&window);
+            if let Some(metadata) = &tmux {
+                metadata.apply(&mut window);
+            }
+            let request = WindowProcessTreeTarget::for_window(&window);
+            let snapshot = capture_snapshot(&request, Path::new("/proc"));
+            let _ = tx.send(Capture {
+                snapshot: Arc::from(snapshot),
+                tmux: tmux.map(|metadata| (request, metadata)),
+            });
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             ctx.request_repaint_of(viewport_id);
         });
         Self {
             target,
             receiver,
+            tmux: None,
             result: None,
             image_loader_helpers: HashSet::new(),
             captured_owner: None,
             presence: Default::default(),
+        }
+    }
+
+    pub(crate) fn matches(&self, target: &WindowProcessTreeTarget) -> bool {
+        self.target == *target
+            || self
+                .tmux
+                .as_ref()
+                .is_some_and(|(resolved, _)| resolved == target)
+    }
+
+    pub(crate) fn apply_captured_pane(&self, window: &mut WindowInfo) {
+        if let Some((_, metadata)) = &self.tmux
+            && self.target == WindowProcessTreeTarget::for_window(window)
+        {
+            metadata.apply(window);
         }
     }
 
@@ -145,7 +179,10 @@ impl WindowProcessTreeLookup {
             return;
         }
         match self.receiver.try_recv() {
-            Ok(document) => self.finish_capture(document),
+            Ok(capture) => {
+                self.tmux = capture.tmux;
+                self.finish_capture(capture.snapshot);
+            }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.result = Some(Arc::new(ProcessTreeSnapshot::unavailable(
                     "Process tree unavailable: collection did not complete.",
@@ -1189,6 +1226,7 @@ mod tests {
         let mut lookup = WindowProcessTreeLookup {
             target: target(10, None),
             receiver,
+            tmux: None,
             result: None,
             image_loader_helpers: HashSet::new(),
             captured_owner: None,
@@ -1197,9 +1235,10 @@ mod tests {
         lookup.poll();
         assert!(lookup.result.is_none());
         sender
-            .send(Arc::new(ProcessTreeSnapshot::unavailable(
-                "completed snapshot",
-            )))
+            .send(Capture {
+                snapshot: Arc::new(ProcessTreeSnapshot::unavailable("completed snapshot")),
+                tmux: None,
+            })
             .ok()
             .unwrap();
         lookup.poll();
