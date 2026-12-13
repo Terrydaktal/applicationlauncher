@@ -228,7 +228,7 @@ def kind(saved):
     return "codex" if name in ("codex", "codex-code-mode") else name
 
 
-def foreground(root_pid, pgid):
+def foreground(root_pid, pgid, *, allow_transcription=False):
     root = process(root_pid)
     pending, seen, matches = [root_pid], set(), []
     while pending:
@@ -242,7 +242,8 @@ def foreground(root_pid, pgid):
             current = process(pid)
             if current["tty"] != root["tty"]:
                 continue
-            if current["group"] == pgid and kind(current) in SHELLS | {"agy", "codex", "pi", "tmux", "htop", "nvtop"}:
+            if current["group"] == pgid and (kind(current) in SHELLS | {"agy", "codex", "pi", "tmux", "htop", "nvtop"}
+                    or (allow_transcription and transcription_command(current))):
                 matches.append(current)
             if kind(current) != "tmux":
                 pending.extend(children(pid))
@@ -298,6 +299,8 @@ def program_plan(saved, executable=None, *, verify_pi_build=False, preserve_pi_b
     name = kind(saved)
     if not os.path.isdir(saved["cwd"]):
         raise Refused("The program working directory is unavailable")
+    if transcription_command(saved):
+        return transcription_plan(saved, executable or latest_binary(name))
     if name == "pi":
         try:
             if preserve_pi_build:
@@ -862,7 +865,7 @@ def snapshot_agents(requests):
 
 
 # The worker is embedded in one isolated interpreter with these implementation sections.
-for _name in ("agent_sessions", "program_restart", "tmux_update"):
+for _name in ("agent_sessions", "transcription", "program_restart", "tmux_update"):
     _source = globals().get("_EMBEDDED_" + _name.upper())
     if _source is None:
         _source = Path(__file__).with_name(_name + ".py").read_text()

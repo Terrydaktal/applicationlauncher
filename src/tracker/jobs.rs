@@ -1,6 +1,7 @@
 use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,6 +29,23 @@ pub enum SavedTerminalJob {
 }
 
 const MAX_INPUT: usize = 1024 * 1024;
+
+#[derive(Deserialize)]
+struct TranscriptionRecipe {
+    program: String,
+    executables: Vec<String>,
+    capture_arguments: Vec<String>,
+    restart_arguments: Vec<String>,
+    script: String,
+}
+
+fn transcription_recipe() -> &'static TranscriptionRecipe {
+    static RECIPE: OnceLock<TranscriptionRecipe> = OnceLock::new();
+    RECIPE.get_or_init(|| {
+        serde_json::from_str(include_str!("../lifecycle/transcription_recipe.json"))
+            .expect("valid embedded transcription recipe")
+    })
+}
 
 fn read_bounded(path: &Path, limit: usize, owned: bool) -> Option<Vec<u8>> {
     let mut file = std::fs::OpenOptions::new()
@@ -123,10 +141,17 @@ pub(super) fn capture(pid: i32, cwd: &Path, windows: &[TrackedWindow]) -> Option
                 config_sha256,
             }
         }
-        ("uv" | "uv-bin", [_, "run", "python", "whisper_service.py"]) => {
+        (_, [_, arguments @ ..])
+            if transcription_recipe()
+                .executables
+                .iter()
+                .any(|name| name == executable)
+                && (arguments == transcription_recipe().capture_arguments
+                    || arguments == transcription_recipe().restart_arguments) =>
+        {
             SavedTerminalJob::Transcription {
                 script_sha256: fingerprint(&read_bounded(
-                    &cwd.join("whisper_service.py"),
+                    &cwd.join(&transcription_recipe().script),
                     MAX_INPUT,
                     true,
                 )?),
@@ -203,26 +228,16 @@ impl SavedTerminalJob {
                 )
             }
             Self::Transcription { script_sha256 } => {
+                let recipe = transcription_recipe();
                 if !cwd.join(".venv/bin/python").is_file()
-                    || read_bounded(&cwd.join("whisper_service.py"), MAX_INPUT, true)
+                    || read_bounded(&cwd.join(&recipe.script), MAX_INPUT, true)
                         .map(|bytes| fingerprint(&bytes))
                         .as_ref()
                         != Some(script_sha256)
                 {
                     return Err("The saved transcription script changed or its virtual environment is unavailable".into());
                 }
-                (
-                    "uv",
-                    [
-                        "run",
-                        "--offline",
-                        "--no-sync",
-                        "python",
-                        "whisper_service.py",
-                    ]
-                    .map(String::from)
-                    .to_vec(),
-                )
+                (recipe.program.as_str(), recipe.restart_arguments.clone())
             }
             Self::SpiceViewer { socket, title, .. } => {
                 let uri = format!(

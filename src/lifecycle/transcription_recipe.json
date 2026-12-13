@@ -1,0 +1,7 @@
+{
+  "program": "uv",
+  "executables": ["uv", "uv-bin"],
+  "capture_arguments": ["run", "python", "whisper_service.py"],
+  "restart_arguments": ["run", "--offline", "--no-sync", "python", "whisper_service.py"],
+  "script": "whisper_service.py"
+}

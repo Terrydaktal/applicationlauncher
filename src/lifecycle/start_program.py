@@ -4,7 +4,15 @@ import os
 import shlex
 import sys
 
-NAMED_PROGRAMS = {"agy", "htop", "nvtop"}
+NAMED_PROGRAMS = {"agy", "htop", "nvtop", "transcription-server"}
+
+
+def transcription_variable(name):
+    return name.startswith("WHISPER_") or name in {
+        "ASSISTANT_DESKTOP_QUEUE_WORKER", "CUDA_VISIBLE_DEVICES", "HF_HOME",
+        "TORCH_HOME", "TRANSCRIPTION_SERVER_REVISION", "UV_CACHE_DIR",
+        "UV_PROJECT_ENVIRONMENT", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+    }
 
 
 def safe_title(title):
@@ -47,6 +55,8 @@ def main():
         os.execvp(shell, fish_argv(source, shell, kind, executable, [executable, *options]))
     environment_file, kind, hint, executable = sys.argv[1:5]
     env = os.environ.copy()
+    if kind == "transcription-server":
+        env = {key: value for key, value in env.items() if not transcription_variable(key)}
     if environment_file:
         with open(environment_file, "rb") as stream:
             data = stream.read(16385)

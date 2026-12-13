@@ -1213,6 +1213,8 @@ def with_launch_context(program):
     if program["kind"] == "agy":
         # Read only at handoff. Keep this process metadata out of the recovery plan.
         return dict(program, agy_login_environment=agy_login_environment(program["process"]))
+    if program["kind"] == "transcription-server":
+        return dict(program, transcription_environment=transcription_environment(program["process"]))
     return program
 
 
@@ -1220,3 +1222,6 @@ def require_launch_context(program):
     expected = program.get("agy_login_environment")
     if expected is not None and agy_login_environment(program["process"]) != expected:
         raise Refused("The agy login context changed; no interruption was attempted")
+    expected = program.get("transcription_environment")
+    if expected is not None and transcription_environment(program["process"]) != expected:
+        raise Refused("The transcription configuration environment changed; no interruption was attempted")

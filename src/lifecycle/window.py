@@ -166,7 +166,8 @@ class WindowUpdate:
             raise worker.Refused("The terminal tab topology is ambiguous")
         tabs = []
         for record in records:
-            root, active = worker.foreground(record["child_pid"], record["foreground_pgid"])
+            root, active = worker.foreground(record["child_pid"], record["foreground_pgid"],
+                                             allow_transcription=True)
             application = worker.kind(active)
             if application == "pi":
                 program = worker.program_plan(active, verify_pi_build=True)
@@ -245,7 +246,8 @@ class WindowUpdate:
             saved = tab["program"]["process"]
             if not worker.same_process(saved):
                 raise worker.Refused("An application changed after preview; nothing further was stopped")
-            root, active = worker.foreground(tab["record"]["child_pid"], tab["record"]["foreground_pgid"])
+            root, active = worker.foreground(tab["record"]["child_pid"], tab["record"]["foreground_pgid"],
+                                             allow_transcription=tab["program"]["kind"] == "transcription-server")
             if (active["pid"], active["start"], active["image"], active["cwd"]) != (
                     saved["pid"], saved["start"], saved["image"], saved["cwd"]):
                 raise worker.Refused("The foreground application changed after preview")

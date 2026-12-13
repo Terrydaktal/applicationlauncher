@@ -625,8 +625,15 @@ alone is not proof of active work. Busy or unverified targets are refused.
 The same Codex activity check supplies warnings for explicit program-only and
 tmux-server updates, where confirming the action permits interruption.
 
-Supported non-tmux programs include Fish, Bash, Zsh, Codex, agy, Pi, htop
-and nvtop, subject to the captured tab and arguments. Whole-window and agy-only
+Supported non-tmux programs include Fish, Bash, Zsh, Codex, agy, Pi, htop,
+nvtop and the transcription server, subject to the captured tab and arguments.
+The transcription server must be running the exact `uv run python
+whisper_service.py` recipe (or its offline restart equivalent). The update
+reuses the project's existing virtual environment without syncing packages and
+verifies that the new server owns the same listening address and port before
+closing the original terminal. Other uv jobs are not supported.
+
+Whole-window and agy-only
 updates use the same exact-conversation checks and preserve the relevant
 login settings without saving them in the plan or embedding them in a startup
 command. Saved restores and live updates share the exact-resume recipes and

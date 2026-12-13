@@ -29,7 +29,7 @@ def exit_receipt(path):
 
 
 def returns_to_fish(program):
-    return program["kind"] in {"codex", "agy", "htop", "nvtop", "pi", "tmux"}
+    return program["kind"] in {"codex", "agy", "htop", "nvtop", "pi", "tmux", "transcription-server"}
 
 
 def fish_command(executable, arguments, shell, receipt=None, *, environment_file=None, title="", kind=""):
@@ -58,7 +58,7 @@ def program_launch_command(program, receipt=None, *, return_shell=None, preserve
 def login_context_file(environment, descriptors):
     data = json.dumps(environment).encode("ascii")
     if len(data) > 16384:
-        raise Refused("The agy login context is too large for a safe handoff")
+        raise Refused("The restart environment is too large for a safe handoff")
     # Commands can be retained or passed to tmux. Only pass a descriptor path,
     # never encode the login settings in argv or serialize them into a plan.
     descriptor = os.memfd_create("agy-login-context", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
@@ -82,6 +82,8 @@ def prepare_program_launch(program, descriptors, *, prepared_command=None, **com
     environment_file = None
     if "agy_login_environment" in launch:
         environment_file = login_context_file(launch["agy_login_environment"], descriptors)
+    elif "transcription_environment" in launch:
+        environment_file = login_context_file(launch["transcription_environment"], descriptors)
     elif prepared_command is not None:
         return launch, prepared_command
     return launch, program_launch_command(launch, environment_file=environment_file, **command_options)
@@ -96,6 +98,15 @@ def check_program(program, root_pid):
         root = process(root_pid)
     except (FileNotFoundError, ProcessLookupError) as error:
         raise ProcessLookupError("The recreated pane's process exited") from error
+    if program["kind"] == "transcription-server":
+        _, active = foreground(root_pid, root["foreground"], allow_transcription=True)
+        if (not transcription_command(active) or active["arguments"][1:] != program["argv"][1:]
+                or active["image"] != program["installed"] or active["cwd"] != program["cwd"]):
+            raise Refused("The restarted transcription command does not match the planned uv job")
+        restored = transcription_plan(active, program["argv"][0])
+        if any(restored[key] != program[key] for key in ("python_image", "project_files", "listener")):
+            raise Refused("The new transcription server has not reopened the verified listener and project")
+        return
     _, active = foreground(root_pid, root["foreground"])
     if kind(active) != program["kind"]:
         raise Refused(f"Expected {program['kind']}; foreground program is {kind(active)}")
@@ -141,7 +152,7 @@ def check_program(program, root_pid):
 
 
 def startup_timeout(program):
-    return {"pi": 120, "agy": 30}.get(program["kind"], 12)
+    return {"pi": 120, "agy": 30, "transcription-server": 120}.get(program["kind"], 12)
 
 
 def verify_program(program, root_pid):
@@ -153,11 +164,13 @@ def verify_program(program, root_pid):
             return
         except (OSError, ProcessLookupError, ValueError, Refused) as error:
             reason = str(error)[:400]
-        time.sleep(0.05)
+        time.sleep(0.2 if program["kind"] == "transcription-server" else 0.05)
     raise Refused("The restarted program did not reach its verified binary, directory and exact session: " + reason)
 
 
 def stop_program(program):
+    if program["kind"] == "transcription-server":
+        return stop_transcription(program)
     if program["kind"] == "agy":
         saved = program["process"]
         planned = {key: value for key, value in program.items() if key != "agy_login_environment"}
