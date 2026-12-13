@@ -78,7 +78,11 @@ def parallel_tmux_scope(snapshot, tabs):
 
 
 def preserves_program(tab):
-    return tab["program"]["kind"] == "tmux"
+    return tab["program"]["kind"] in {"tmux", "opsec-viewer"}
+
+
+opsec_viewer_process = worker.opsec_viewer_process
+opsec_identity = worker.opsec_identity
 
 
 class WindowUpdate:
@@ -93,6 +97,7 @@ class WindowUpdate:
         self.snapshot = None
         self.tabs = []
         self.launch_contexts = {}
+        self.opsec_viewers = {}
         self.timings = update_timing.from_directory(self.directory)
 
     def remote(self, action, value=None, timeout=45000):
@@ -166,6 +171,12 @@ class WindowUpdate:
             raise worker.Refused("The terminal tab topology is ambiguous")
         tabs = []
         for record in records:
+            program = opsec_viewer_process(record)
+            if program is not None:
+                program = dict(program, guest=opsec_identity(program))
+                tabs.append(dict(program=program, record=record, active=record["active"],
+                                 cwd=program["process"]["cwd"]))
+                continue
             root, active = worker.foreground(record["child_pid"], record["foreground_pgid"],
                                              allow_transcription=True)
             application = worker.kind(active)
@@ -213,12 +224,22 @@ class WindowUpdate:
             if title:
                 tab["title"] = title
             tabs.append(tab)
+        if (any(tab["program"]["kind"] == "opsec-viewer" for tab in tabs)
+                and not all(preserves_program(tab) for tab in tabs)):
+            raise worker.Refused("Move restarting programs to another window before updating this Opsec viewer")
         return tabs
 
     def stage_tabs(self):
         staged = []
         for tab in self.tabs:
             program = tab["program"]
+            if program["kind"] == "opsec-viewer":
+                token = uuid.uuid4().hex
+                self.opsec_viewers[tab["record"]["tab_uuid"]] = token
+                identity = json.dumps(program["guest"], sort_keys=True, separators=(",", ":"))
+                staged.append(dict(argv=[*program["argv"], "pi-viewer-attach", program["workspace"], identity, token],
+                                   executable=program["argv"][0], cwd=tab["cwd"], active=tab["active"]))
+                continue
             command = {key: tab[key] for key in ("argv", "executable", "cwd", "active", "title", "environment") if key in tab}
             shell = tab.get("return_shell")
             # Fish may update the title during startup. Its child shim sets the
@@ -243,6 +264,9 @@ class WindowUpdate:
         for tab in self.tabs:
             if "application_target" in tab:
                 self.require_target(tab["application_target"])
+            if tab["program"]["kind"] == "opsec-viewer":
+                self.verify_original_opsec_viewer(tab)
+                continue
             saved = tab["program"]["process"]
             if not worker.same_process(saved):
                 raise worker.Refused("An application changed after preview; nothing further was stopped")
@@ -267,6 +291,13 @@ class WindowUpdate:
                 shell = tab["return_shell"]
                 self.require_target(dict(shell, name="fish"))
 
+    def verify_original_opsec_viewer(self, tab):
+        program = tab["program"]
+        viewer = opsec_viewer_process(tab["record"])
+        if (viewer != {key: value for key, value in program.items() if key != "guest"}
+                or opsec_identity(viewer) != program["guest"]):
+            raise worker.Refused("The original Opsec viewer or its guest session changed")
+
     def verify_tmux(self, program, active, *, attachment_timeout=0):
         original = program["server"]
         server, session, _ = worker.tmux_client(active, expected_server=original, attachment_timeout=attachment_timeout)
@@ -282,6 +313,8 @@ class WindowUpdate:
 
     def stop_tab(self, tab, retire_tmux=False):
         program = self.handoff_program(tab)
+        if program["kind"] == "opsec-viewer":
+            return  # Close only the old local window, after verifying the replacement attachment.
         worker.require_idle_codex(program)
         if program["kind"] == "tmux":
             if not retire_tmux: return
@@ -361,7 +394,9 @@ class WindowUpdate:
             raise worker.Refused("The replacement tab topology changed")
         for tab, record in zip(self.tabs, records, strict=True):
             program = self.handoff_program(tab)
-            if program["kind"] == "tmux":
+            if program["kind"] == "opsec-viewer":
+                self.verify_opsec_replacement(tab, record)
+            elif program["kind"] == "tmux":
                 deadline = time.monotonic() + 5
                 while True:
                     root = worker.process(record["child_pid"])
@@ -382,6 +417,24 @@ class WindowUpdate:
                 worker.verify_program(program, record["child_pid"])
         self.event("applications_verified")
         return result
+
+    def verify_opsec_replacement(self, tab, record):
+        program = tab["program"]
+        token = self.opsec_viewers[tab["record"]["tab_uuid"]]
+        deadline = time.monotonic() + 8
+        while True:
+            try:
+                root = worker.process(record["child_pid"])
+                viewer = opsec_viewer_process(dict(record, foreground_pgid=root["foreground"]))
+                if (viewer is not None and viewer["token"] == token and viewer["argv"] == program["argv"]
+                        and viewer["workspace"] == program["workspace"] and viewer["script"] == program["script"]
+                        and opsec_identity(viewer) == program["guest"]):
+                    return
+            except (OSError, worker.Refused):
+                pass  # The replacement may still be starting up.
+            if time.monotonic() >= deadline:
+                raise worker.Refused("The replacement did not attach to the exact Opsec Pi guest session")
+            time.sleep(0.1)
 
     def track_closure(self, window, closing=True):
         job = self.request.get("job_id")
@@ -559,6 +612,9 @@ class WindowUpdate:
             self.released = True
             with self.timings.span("verify"):
                 verified = self.verify_replacement() or {}
+                for tab in self.tabs:
+                    if tab["program"]["kind"] == "opsec-viewer":
+                        self.verify_original_opsec_viewer(tab)
             if resize_history:
                 resize_target = compositor_window(verified.get("replacement_window_id"), verified.get("pid"))
                 history_transferred = self.apply_resize_history(resize_source, resize_target, resize_history)

@@ -11,6 +11,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shlex
 import shutil
@@ -403,6 +404,164 @@ def require_handoff(binding):
         raise Refused("The terminal tab input is disabled or another update is pending")
 
 
+def opsec_connector():
+    entry = Path.home() / ".local/bin/opsec-vm"
+    if not entry.is_symlink():
+        return None
+    entry = entry.resolve(strict=False)
+    if entry.name != "opsec-vm" or entry.parent.name != "bin":
+        return None
+    script = entry.parent.parent / "vm/client.py"
+    if not script.is_file() or script.is_symlink():
+        return None
+    metadata = script.stat()
+    if metadata.st_uid != os.getuid() or metadata.st_mode & 0o022:
+        return None
+    return ["/usr/bin/python3", "-I", str(script)]
+
+
+def opsec_viewer_process(record):
+    prefix = opsec_connector()
+    if prefix is None or record["foreground_pgid"] <= 1:
+        return None
+    try:
+        active = process(record["foreground_pgid"])
+    except (OSError, Refused):
+        return None
+    argv = active.get("arguments", [])
+    if argv[:3] != prefix or len(argv) < 5 or argv[3] not in {"pi", "pi-viewer-attach"}:
+        return None
+    root = process(record["child_pid"])
+    if (active["image"] != file_identity(prefix[0]) or active["tty"] == 0 or active["tty"] != root["tty"]
+            or active["foreground"] != active["group"] or active["group"] != active["pid"]):
+        raise Refused("The Opsec viewer is not the terminal's foreground process")
+    action, *args = argv[3:]
+    if action == "pi":
+        if "--legacy-terminal" in args or "--restart-terminal" in args:
+            raise Refused("Opsec reattachment requires a known tmux-simple Pi workspace")
+        if args[:1] == ["--workspace"]:
+            if len(args) < 2:
+                raise Refused("Missing Opsec viewer workspace")
+            workspace, *tail = args[1:]
+        else:
+            workspace, tail = "/workspace", args
+        if tail[:1] == ["--"]:
+            tail = tail[1:]
+        token = None
+    else:
+        if len(args) != 3:
+            raise Refused("Invalid Opsec viewer attachment")
+        workspace, *tail = args
+        token = tail[1]
+    if (not workspace.startswith("/") or len(workspace) > 4096 or ".." in Path(workspace).parts
+            or any(ord(c) < 32 for c in workspace)):
+        raise Refused("Invalid Opsec viewer workspace")
+    if root["pid"] != active["pid"] and (kind(root) not in SHELLS
+            or active["parent"] != root["pid"] or children(root["pid"]) != [active["pid"]]):
+        raise Refused("The Opsec viewer shares its terminal with another job")
+    pids = children(active["pid"])
+    if len(pids) != 1:
+        raise Refused("Cannot identify exactly one Opsec SSH viewer")
+    ssh = process(pids[0])
+    dispatcher = "opsec-guest" if action == "pi" else "opsec-pi-viewer"
+    expected = ["/usr/bin/ssh", "-F", "/dev/null", "-o", "ControlPath=/run/opsec-whonix-terminal/master",
+                "-o", "ControlMaster=no", "-o", "ProxyCommand=false", "-o", "BatchMode=yes",
+                "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes",
+                "-t", "qwen@opsec-qwen", shlex.join(["/home/qwen/.local/bin/" + dispatcher, action, workspace, *tail])]
+    if (ssh["image"] != file_identity("/usr/bin/ssh") or ssh["arguments"] != expected
+            or ssh["parent"] != active["pid"] or ssh["group"] != active["group"]
+            or ssh["tty"] != active["tty"] or children(ssh["pid"])):
+        raise Refused("The Opsec viewer is not using its managed SSH connection")
+    return dict(kind="opsec-viewer", process=active, ssh=ssh, workspace=workspace,
+                script=file_identity(prefix[2]), argv=prefix, token=token)
+
+
+def opsec_identity(program):
+    token = [program["token"]] if program["token"] is not None else []
+    try:
+        result = subprocess.run([*program["argv"], "pi-viewer-identity", program["workspace"], *token],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=4, check=True)
+        if len(result.stdout) > 1024:
+            raise ValueError("oversized Opsec viewer identity")
+        value = json.loads(result.stdout)
+        if (not isinstance(value, dict) or set(value) != {"boot", "server", "start", "session", "created",
+                "pane", "pane_pid", "pane_start"} or any(not isinstance(v, str) for v in value.values())):
+            raise ValueError("invalid Opsec viewer identity")
+        return value
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise Refused("Cannot verify the existing Opsec Pi guest attachment") from error
+
+
+def opsec_update_call(viewer, expected=None):
+    command = "pi-viewer-update-status" if expected is None else "pi-viewer-update"
+    arguments = [] if expected is None else [json.dumps(expected, separators=(",", ":"))]
+    if viewer["token"] is not None:
+        arguments.append(viewer["token"])
+    if file_identity(viewer["argv"][2]) != viewer["script"]:
+        raise Refused("The local Opsec connector changed")
+    try:
+        result = subprocess.run([*viewer["argv"], command, viewer["workspace"], *arguments],
+                                stdin=subprocess.DEVNULL, capture_output=True,
+                                timeout=2 if expected is None else 75, check=True)
+        if len(result.stdout) > 2048:
+            raise ValueError("oversized guest Pi update status")
+        value = json.loads(result.stdout)
+        if expected is not None:
+            if value != {"ok": True}:
+                raise ValueError("invalid guest Pi update result")
+            return value
+        if (not isinstance(value, dict) or set(value) != {"pane", "running", "latest", "pid", "start", "session"}
+                or not isinstance(value["pane"], dict) or type(value["pid"]) is not int or value["pid"] <= 1
+                or not isinstance(value["start"], str) or not value["start"].isdecimal()
+                or not all(isinstance(value[k], str) and re.fullmatch(r"[a-f0-9]{20}", value[k])
+                           for k in ("running", "latest"))
+                or (value["session"] is not None and (not isinstance(value["session"], str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", value["session"])))):
+            raise ValueError("invalid guest Pi update status")
+        return value
+    except subprocess.CalledProcessError as error:
+        if expected is not None and b"guest Pi is busy or could not save its restart" in error.stderr:
+            raise Refused("Guest Pi is busy or could not save its restart; nothing was restarted") from error
+        raise Refused("Could not verify guest Pi update state; no automatic restart retry was attempted") from error
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise Refused("Could not verify guest Pi update state; no automatic restart retry was attempted") from error
+
+
+def opsec_status(pid, start):
+    viewer = opsec_viewer_process(dict(child_pid=pid, foreground_pgid=pid))
+    if viewer is None or viewer["process"]["start"] != start:
+        raise Refused("No verified Pi Opsec viewer for this process")
+    guest = opsec_update_call(viewer)
+    if not same_process(viewer["process"]) or not same_process(viewer["ssh"]):
+        raise Refused("The local Opsec viewer changed")
+    if guest["running"] == guest["latest"]:
+        return "current"
+    return "outdated" if guest["session"] is not None else "unknown"
+
+
+def inspect_opsec_update(window, binding, requested, payload):
+    action = dict(id="program", label="Update Pi in this guest pane", eligible=False)
+    plans = {}
+    try:
+        if not binding.get("input_enabled", True):
+            raise Refused("The active terminal tab is read-only")
+        viewer = opsec_viewer_process(binding)
+        if viewer is None or (viewer["process"]["pid"], viewer["process"]["start"]) != (
+                requested["pid"], requested["start_ticks"]):
+            raise Refused("The selected Pi Opsec viewer changed")
+        guest = opsec_update_call(viewer)
+        if guest["running"] == guest["latest"]:
+            raise Refused("Pi already runs the latest installed guest build; nothing was restarted")
+        if guest["session"] is None:
+            raise Refused("Guest Pi has no safe restart channel; use /restart in Pi once")
+        plans["program"] = dict(kind="opsec_program", viewer=viewer, guest=guest, binding=binding, input=payload)
+        action.update(eligible=True, message="Restart only Pi in its existing guest pane and chat.",
+                      program=dict(identity=requested, executable=viewer["argv"][2], cwd=viewer["workspace"]))
+    except (OSError, ValueError, Refused) as error:
+        action["message"] = str(error)
+    return dict(actions=[action], plans=plans, title=window["title"])
+
+
 def require_requested_process(saved, requested):
     if requested is None:
         return
@@ -423,8 +582,8 @@ def inspect(payload, system):
     if requested is not None and (not isinstance(requested, dict)
             or type(requested.get("pid")) is not int or requested["pid"] <= 1
             or type(requested.get("start_ticks")) is not int or requested["start_ticks"] <= 0
-            or requested.get("application") not in ("fish", "codex", "pi", "agy", "tmux")):
-        raise Refused("Select an exact running Fish, Codex, Pi, agy or tmux client process")
+            or requested.get("application") not in ("fish", "codex", "pi", "agy", "tmux", "opsec-pi")):
+        raise Refused("Select an exact supported application process")
     selected = [window for window in payload["windows"] if window["id"] == payload["window_id"]]
     if len(selected) != 1 or selected[0]["class"].lower() not in {"xfce4-terminal", "org.xfce.terminal"}:
         raise Refused("Select an existing xfce4-terminal window")
@@ -436,6 +595,8 @@ def inspect(payload, system):
     if len(candidates) != 1:
         raise Refused("The selected window cannot be mapped unambiguously to its active terminal tab")
     binding = candidates[0]
+    if requested is not None and requested["application"] == "opsec-pi":
+        return inspect_opsec_update(window, binding, requested, payload)
     root, active = foreground(int(binding["child_pid"]), int(binding["foreground_pgid"]))
     actions, plans = [], {}
 
@@ -586,6 +747,11 @@ def execute_locked(plan, system, directory):
     restoration = None
     viewer_gate, viewer_problem, viewer_commits = None, None, []
     try:
+        if plan["kind"] == "opsec_program":
+            if opsec_viewer_process(plan["binding"]) != plan["viewer"]:
+                raise Refused("The local Opsec viewer changed before restart")
+            opsec_update_call(plan["viewer"], plan["guest"])
+            return dict(ok=True, message="Pi updated in its existing guest pane and chat.")
         if plan["kind"] == "terminal_program":
             binding, program = plan["binding"], plan["program"]
             if restart_pi_in_supervisor(program, plan["root"]["pid"]):
@@ -811,6 +977,9 @@ def execute_locked(plan, system, directory):
 
 
 def main(arguments):
+    if len(arguments) == 3 and arguments[0] == "opsec-pi-status":
+        print(json.dumps(opsec_status(int(arguments[1]), int(arguments[2]))))
+        return
     if len(arguments) == 2 and arguments[0] == "snapshot-agents":
         print(json.dumps(snapshot_agents(json.loads(arguments[1]))))
         return

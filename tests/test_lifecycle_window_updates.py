@@ -14,6 +14,40 @@ from unittest.mock import Mock, patch
 from test_lifecycle_windows import worker, window
 
 
+class OpsecApplicationUpdate(unittest.TestCase):
+    def test_only_the_verified_outdated_guest_client_makes_a_restart_plan(self):
+        binding = dict(input_enabled=True, child_pid=123, foreground_pgid=123)
+        target = dict(pid=123, start_ticks=456, application='opsec-pi')
+        viewer = dict(process=dict(pid=123, start=456), argv=['python3', '-I', '/repo/vm/client.py'],
+                      workspace='/workspace/task')
+        status = dict(running='a' * 20, latest='b' * 20, session='c' * 64)
+        with patch.object(worker, 'opsec_viewer_process', return_value=viewer), \
+                patch.object(worker, 'opsec_update_call', return_value=status) as probe:
+            prepared = worker.inspect_opsec_update(dict(title='Pi'), binding, target, {})
+            self.assertEqual(prepared['actions'][0]['program']['identity'], target)
+            self.assertEqual(prepared['plans']['program']['guest'], status)
+            probe.return_value = dict(status, latest=status['running'])
+            self.assertEqual(worker.inspect_opsec_update(dict(title='Pi'), binding, target, {})['plans'], {})
+            probe.return_value = dict(status, session=None)
+            self.assertEqual(worker.inspect_opsec_update(dict(title='Pi'), binding, target, {})['plans'], {})
+            probe.reset_mock()
+            self.assertEqual(worker.inspect_opsec_update(dict(title='Pi'), binding, dict(target, start_ticks=1), {})['plans'], {})
+            probe.assert_not_called()
+
+    def test_execution_revalidates_the_viewer_before_requesting_a_guest_restart(self):
+        plan = dict(kind='opsec_program', binding={}, viewer={'pid': 123}, guest={'session': 'chat'}, input={})
+        with patch.object(worker, 'inspect', return_value={'plans': {'program': plan}}), \
+                patch.object(worker, 'opsec_viewer_process', return_value=plan['viewer']) as inspect_viewer, \
+                patch.object(worker, 'opsec_update_call', Mock()) as update:
+            self.assertTrue(worker.execute_locked(plan, None, None)['ok'])
+            update.assert_called_once_with(plan['viewer'], plan['guest'])
+            inspect_viewer.return_value = None
+            rejected = worker.execute_locked(plan, None, None)
+            self.assertFalse(rejected['ok'])
+            self.assertIn('viewer changed', rejected['message'])
+            self.assertEqual(update.call_count, 1)
+
+
 class InstalledImages(unittest.TestCase):
     def test_named_program_titles_ignore_previous_captions_in_every_path(self):
         title = worker._startup["startup_title"]
@@ -38,6 +72,39 @@ class InstalledImages(unittest.TestCase):
         shutil.copyfile("/bin/true", path)
         path.chmod(0o700)
         return str(path)
+
+    def test_opsec_viewer_is_staged_without_relaunching_the_remote_application(self):
+        process = {"pid": 123, "cwd": str(self.root)}
+        viewer = dict(kind="opsec-viewer", process=process, argv=["/usr/bin/python3", "-I", "/fixture/client.py"],
+                      workspace="/workspace/project", script=[1], token=None)
+        guest = dict(boot="boot", session="$0", pane="%0", server="123", start="1", created="2",
+                     pane_pid="124", pane_start="3")
+        record = dict(child_pid=123, foreground_pgid=123, active=True, tab_uuid="old")
+        with patch.object(window, "opsec_viewer_process", return_value=viewer), \
+                patch.object(window, "opsec_identity", return_value=guest), \
+                patch.object(worker, "foreground", side_effect=AssertionError("Used the native application restart")):
+            self.job.tabs = self.job.capture_tabs(dict(records=[record]))
+        tab, = self.job.tabs
+        self.assertTrue(window.preserves_program(tab))
+        with patch.object(worker, "stop_program", side_effect=AssertionError("Stopped a viewer before handover")):
+            self.job.stop_tab(tab)
+        command, = self.job.stage_tabs()
+        self.assertEqual(command["argv"][:-2], [*viewer["argv"], "pi-viewer-attach", viewer["workspace"]])
+        token = self.job.opsec_viewers["old"]
+        self.assertEqual(command["argv"][-1], token)
+        replacement = dict(viewer, token=token)
+        with patch.object(worker, "process", return_value=dict(foreground=456)), \
+                patch.object(window, "opsec_viewer_process", return_value=replacement), \
+                patch.object(window, "opsec_identity", return_value=guest):
+            self.job.verify_opsec_replacement(tab, dict(child_pid=456))
+        for actual, identity in ((dict(replacement, token="unrelated"), guest),
+                                 (replacement, dict(guest, pane_pid="500"))):
+            with patch.object(worker, "process", return_value=dict(foreground=456)), \
+                    patch.object(window, "opsec_viewer_process", return_value=actual), \
+                    patch.object(window, "opsec_identity", return_value=identity), \
+                    patch.object(window.time, "monotonic", side_effect=[0, 9]):
+                with self.assertRaisesRegex(worker.Refused, "exact Opsec Pi guest session"):
+                    self.job.verify_opsec_replacement(tab, dict(child_pid=456))
 
     def test_latest_native_images_are_pinned_for_fish_codex_and_tmux(self):
         for name in ("fish", "codex", "tmux"):

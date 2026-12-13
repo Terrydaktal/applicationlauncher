@@ -816,6 +816,31 @@ mechanisms; it does not decide how to resume Codex or Pi. Confirmed operations
 use separate transient user workers so closing the GUI does not abort one.
 Restarts and workspace restores are serialized to avoid competing changes.
 
+Individual Pi updates require a verified difference between its running runtime
+or extensions and the installed build. A current or unknown build cannot be
+restarted as an update. The shared backend uses Pi's private, process- and
+session-bound restart socket when its Python supervisor components have not
+changed since supervisor startup. Pi saves the unsent draft and restarts only
+its Node child; the terminal tab, tmux pane and supervisor remain alive. Legacy
+processes, pinned profiles, changed supervisor files or missing sockets retain
+full replacement. A refused or lost reply after sending a cooperative request
+never triggers a second replacement; the same session and build must verify.
+
+Desktop Pi restart verification binds the selected profile manifest, ordered
+extension paths and file identities. The new process must report that exact
+selection, the expected SDK, and a current runtime/extension receipt. Composite
+extension hashes include process-specific release paths, so an old process's
+comparison hash is not used as the expected hash of the replacement. This avoids
+reporting a successful profile update as a failure after the startup deadline.
+
+For a managed Whonix Pi Opsec viewer, **Update Terminal** replaces the local
+terminal and reconnects through the existing Opsec transport. The guest reports
+the exact tmux server, session and live pane identities, and verifies the
+replacement attachment before the old local window closes. The updater never
+starts the guest or restarts Pi. Legacy sessions, generic SSH commands and
+mixed windows containing applications that would need restarting are not
+eligible for this handover.
+
 See [release builds and diagnostics](#release-builds-and-diagnostics) for finding timing records and collecting
 diagnostics, and [Architecture](#architecture-and-project-layout) for the regular window feed.
 
