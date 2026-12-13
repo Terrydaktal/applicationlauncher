@@ -713,6 +713,19 @@ fn tmux_terminal_passes_saved_values_as_arguments_not_shell_source() {
 }
 
 #[test]
+fn exact_codex_restore_uses_the_verified_directory_instead_of_saved_argument_values() {
+    let cwd = Path::new("/verified directory");
+    let saved = ["--no-daemon", "--cd", "/wrong-directory", "--cd=/also-wrong"].map(String::from);
+    let id = "12345678-1234-1234-1234-123456789abc";
+    let options = exact_codex_options(&saved, cwd).unwrap();
+    assert_eq!(
+        crate::lifecycle::recipe::agent_resume_argv("codex", id, &options).unwrap(),
+        ["codex", "resume", id, "--no-daemon", "--cd", "/verified directory"]
+    );
+    assert!(exact_codex_options(&[], cwd).unwrap().is_empty());
+}
+
+#[test]
 fn remote_codex_restore_replays_only_the_saved_bypass_option() {
     let saved = super::super::codex_restore_arguments(&[
         "codex".into(),

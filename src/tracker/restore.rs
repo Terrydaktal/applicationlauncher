@@ -805,6 +805,26 @@ fn invalid_agent(detail: impl Into<String>) -> LaunchUnavailable {
     }
 }
 
+fn exact_codex_options(
+    saved_arguments: &[String],
+    cwd: &Path,
+) -> Result<Vec<String>, LaunchUnavailable> {
+    use super::model::{CODEX_EXPLICIT_CWD_ARGUMENT, codex_resume_options};
+    let mut options: Vec<_> = codex_resume_options(saved_arguments)
+        .map(str::to_owned)
+        .collect();
+    if saved_arguments
+        .iter()
+        .any(|arg| arg == CODEX_EXPLICIT_CWD_ARGUMENT)
+    {
+        let directory = cwd
+            .to_str()
+            .ok_or_else(|| invalid_agent("The conversation directory is not UTF-8"))?;
+        options.extend([CODEX_EXPLICIT_CWD_ARGUMENT.into(), directory.into()]);
+    }
+    Ok(options)
+}
+
 fn agent_arguments(
     kind: &str,
     agent: Option<&super::SavedAgent>,
@@ -820,14 +840,7 @@ fn agent_arguments(
         return Err(invalid_agent("The saved conversation identity is invalid"));
     }
     let (target, options) = match agent {
-        SavedAgent::Codex { .. } => (
-            id,
-            super::codex_resume_arguments(safe_arguments)
-                .into_iter()
-                .skip(3)
-                .map(String::from)
-                .collect(),
-        ),
+        SavedAgent::Codex { .. } => (id, exact_codex_options(safe_arguments, cwd)?),
         SavedAgent::Agy { .. } => (id, Vec::new()),
         SavedAgent::Pi { file, options, .. } => {
             let file_path = Path::new(file);

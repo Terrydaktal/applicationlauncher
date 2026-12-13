@@ -180,6 +180,17 @@ class CodexSessions(unittest.TestCase):
         self.assertEqual(plan["argv"], ["/fixture/new-codex", "resume", self.root])
         self.assertNotIn("--last", plan["argv"])
 
+    def test_restart_recipe_accepts_codex_self_restart_arguments(self):
+        with tempfile.TemporaryDirectory(prefix="codex project ") as cwd, self.opened_rollouts(
+                [self.metadata(self.root)]) as saved:
+            saved.update(cwd=cwd, executable="/fixture/codex",
+                         arguments=["codex", "--no-daemon", "--cd", cwd, "resume", self.root])
+            with patch.object(worker, "file_identity", return_value=[1, 2, 3, 4]):
+                plan = worker.program_plan(saved, executable="/fixture/new-codex")
+        self.assertEqual(plan["cwd"], cwd)
+        self.assertEqual(plan["argv"],
+                         ["/fixture/new-codex", "resume", self.root, "--no-daemon", "--cd", cwd])
+
     def test_server_preview_accepts_codex_with_child_agents_without_stopping_any_sessions(self):
         rows = [self.metadata(self.root), *[self.metadata(identity, self.root) for identity in self.children]]
         server = dict(process=dict(pid=456, start=789), socket="/fixture/tmux.sock", binary="/fixture/tmux")
@@ -643,6 +654,20 @@ class Guards(unittest.TestCase):
         for arguments in (["codex", "explain a password"], ["codex", "--", "--yolo"], ["codex", "--model"]):
             with self.subTest(arguments=arguments), self.assertRaises(worker.Refused):
                 worker.codex_options(arguments)
+
+    def test_codex_directory_option_requires_the_live_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            cwd = Path(root) / "work"
+            cwd.mkdir()
+            alias = Path(root) / "work alias"
+            alias.symlink_to(cwd, target_is_directory=True)
+            for args in (["--cd", str(cwd)], [f"--cd={alias}"], ["-C", str(cwd)]):
+                with self.subTest(args=args):
+                    self.assertEqual(worker.codex_options(["codex", *args, "--no-daemon"], cwd=str(cwd)),
+                                     ["--no-daemon", "--cd", str(cwd)])
+            for args in (["--cd", root], ["--cd=work"], ["--cd="], ["--cd"], ["-C", "/missing-codex-directory"]):
+                with self.subTest(args=args), self.assertRaisesRegex(worker.Refused, "launch directory"):
+                    worker.codex_options(["codex", *args], cwd=cwd)
 
     def test_preview_signature_changes_for_process_binary_session_or_scope(self):
         plan = {"kind":"tmux_pane", "pane_id":"%1", "program":{"argv":["/bin/codex", "resume", "one"], "process":{"pid":12, "start":42, "image":[1,2,3,4]}}}

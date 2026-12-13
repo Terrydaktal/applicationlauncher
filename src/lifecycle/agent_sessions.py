@@ -243,11 +243,11 @@ def codex_interruption_note(programs):
     return (" and ".join(messages) + " may be interrupted." if messages else None)
 
 
-def codex_options(arguments):
-    result, index = [], 1
+def codex_options(arguments, *, cwd=None):
+    result, index, explicit_cwd = [], 1, False
     values = {"-m", "--model", "-p", "--profile", "-c", "--config", "--sandbox", "-a", "--ask-for-approval"}
     switches = {"--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-all-permissions",
-                "--yolo", "--full-auto", "--search", "--no-alt-screen"}
+                "--yolo", "--full-auto", "--search", "--no-alt-screen", "--no-daemon"}
     while index < len(arguments):
         value = arguments[index]
         index += 1
@@ -258,7 +258,22 @@ def codex_options(arguments):
             continue
         except ValueError:
             pass
-        if value in switches:
+        if value in ("-C", "--cd") or value.startswith("--cd="):
+            if value.startswith("--cd="):
+                directory = value.removeprefix("--cd=")
+            elif index < len(arguments):
+                directory = arguments[index]
+                index += 1
+            else:
+                directory = ""
+            try:
+                verified = cwd is not None and os.path.isabs(directory) and os.path.samefile(directory, cwd)
+            except OSError:
+                verified = False
+            if not verified:
+                raise Refused("Codex's launch directory could not be verified against its current working directory")
+            explicit_cwd = True
+        elif value in switches:
             result.append(value)
         elif value in values and index < len(arguments):
             result.extend([value, arguments[index]])
@@ -267,6 +282,9 @@ def codex_options(arguments):
             result.append(value)
         else:
             raise Refused(f"Codex launch option cannot be replayed safely: {value[:80]}")
+    if explicit_cwd:
+        # An explicit --cd takes precedence over Codex's resume directory preference.
+        result.extend(["--cd", cwd])
     return result
 
 

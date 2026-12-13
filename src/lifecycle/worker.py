@@ -268,7 +268,7 @@ def program_plan(saved, executable=None):
         return plan
     executable = latest_binary(name) if executable is None else executable
     if name == "codex":
-        arguments = agent_resume_argv("codex", session_id(saved), codex_options(saved["arguments"]),
+        arguments = agent_resume_argv("codex", session_id(saved), codex_options(saved["arguments"], cwd=saved["cwd"]),
                                       executable=executable)
     elif name in SHELLS:
         if children(saved["pid"]):

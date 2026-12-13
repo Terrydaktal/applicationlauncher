@@ -529,6 +529,8 @@ fn merge_live_restore_spec(mut stored: RestoreSpec, inferred: RestoreSpec) -> Re
 }
 
 const CODEX_BYPASS_ARGUMENT: &str = "--dangerously-bypass-approvals-and-sandbox";
+const CODEX_NO_DAEMON_ARGUMENT: &str = "--no-daemon";
+pub(super) const CODEX_EXPLICIT_CWD_ARGUMENT: &str = "--cd";
 
 fn is_codex_bypass_argument(argument: &str) -> bool {
     matches!(
@@ -545,28 +547,63 @@ pub fn codex_restore_arguments(command_arguments: &[String]) -> Vec<String> {
     {
         return Vec::new();
     }
-    if command_arguments
-        .iter()
-        .skip(1)
-        .take_while(|argument| argument.as_str() != "--")
-        .any(|argument| is_codex_bypass_argument(argument))
-    {
-        vec![CODEX_BYPASS_ARGUMENT.into()]
-    } else {
-        Vec::new()
+    let mut args = command_arguments.iter().skip(1).map(String::as_str);
+    let mut explicit_cwd = false;
+    let options = std::iter::from_fn(|| {
+        loop {
+            match args.next()? {
+                "--" => return None,
+                "-C" | CODEX_EXPLICIT_CWD_ARGUMENT => {
+                    explicit_cwd |= !args.next().filter(|arg| *arg != "--")?.is_empty();
+                }
+                arg if arg.starts_with("--cd=") => {
+                    explicit_cwd |= arg.len() > "--cd=".len();
+                }
+                "-m" | "--model" | "-c" | "--config" | "-p" | "--profile" | "-a"
+                | "--ask-for-approval" | "--sandbox" => {
+                    args.next().filter(|arg| *arg != "--")?;
+                }
+                option => return Some(option),
+            }
+        }
+    });
+    let mut saved: Vec<_> = codex_allowed_options(options)
+        .map(str::to_owned)
+        .collect();
+    if explicit_cwd {
+        // Save only the intent. The validated working directory is stored separately.
+        saved.push(CODEX_EXPLICIT_CWD_ARGUMENT.into());
     }
+    saved
 }
 
 /// Validate saved options again at launch; arbitrary saved arguments are not replayed.
-pub fn codex_resume_arguments(saved_arguments: &[String]) -> Vec<&'static str> {
-    let mut arguments = vec!["codex", "resume", "--last"];
-    if saved_arguments
-        .iter()
-        .any(|argument| is_codex_bypass_argument(argument))
-    {
-        arguments.push(CODEX_BYPASS_ARGUMENT);
+pub(super) fn codex_resume_options(saved_arguments: &[String]) -> impl Iterator<Item = &'static str> {
+    codex_allowed_options(saved_arguments.iter().map(String::as_str))
+}
+
+fn codex_allowed_options<'a>(
+    arguments: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = &'static str> {
+    let mut bypass = false;
+    let mut no_daemon = false;
+    for argument in arguments {
+        bypass |= is_codex_bypass_argument(argument);
+        no_daemon |= argument == CODEX_NO_DAEMON_ARGUMENT;
     }
-    arguments
+    [
+        no_daemon.then_some(CODEX_NO_DAEMON_ARGUMENT),
+        bypass.then_some(CODEX_BYPASS_ARGUMENT),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+pub fn codex_resume_arguments(saved_arguments: &[String]) -> Vec<&'static str> {
+    ["codex", "resume", "--last"]
+        .into_iter()
+        .chain(codex_resume_options(saved_arguments))
+        .collect()
 }
 
 pub(crate) fn terminal_process_matches(
@@ -762,6 +799,32 @@ mod tests {
             codex_resume_arguments(&["--yolo".into(), CODEX_BYPASS_ARGUMENT.into()]),
             ["codex", "resume", "--last", CODEX_BYPASS_ARGUMENT,]
         );
+    }
+
+    #[test]
+    fn codex_capture_preserves_standalone_mode_without_storing_a_raw_directory() {
+        let session = "12345678-1234-1234-1234-123456789abc";
+        let argv = [
+            "codex",
+            "--no-daemon",
+            "--cd",
+            "/project with spaces",
+            "resume",
+            session,
+        ]
+        .map(String::from);
+        assert_eq!(codex_restore_arguments(&argv), ["--no-daemon", "--cd"]);
+        for (argv, expected) in [
+            (["codex", "--", "--no-daemon"], &[][..]),
+            (["codex", "--cd", "/project"], &["--cd"][..]),
+            (
+                ["codex", "--cd=/project", "--no-daemon"],
+                &["--no-daemon", "--cd"][..],
+            ),
+            (["fish", "-c", "--no-daemon"], &[][..]),
+        ] {
+            assert_eq!(codex_restore_arguments(&argv.map(String::from)), expected);
+        }
     }
 
     #[test]
