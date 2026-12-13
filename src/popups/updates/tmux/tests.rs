@@ -223,7 +223,7 @@ fn server_result_is_a_distinct_status_view_and_cannot_repeat_the_update() {
         }
         assert!(!content.contains(UPDATE), "{content}");
         assert!(!content.contains(ACCEPT), "{content}");
-        assert!(!content.contains("stops ALL sessions"), "{content}");
+        assert!(!content.contains("stops all sessions"), "{content}");
         assert!(!state.accepted);
         assert_eq!(
             frame(&ctx, &mut state, click(position(&output, "Close"))).1,
@@ -287,7 +287,7 @@ fn server_popup_only_offers_server_restart_and_requires_explicit_consent() {
     let output = settled(&ctx, &mut state);
     let content = text(&output);
     for expected in [
-        "stops ALL sessions",
+        "stops all sessions",
         "SAME existing terminal windows",
         "Detached sessions remain detached",
         "Session: detached",
