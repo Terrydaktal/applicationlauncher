@@ -176,6 +176,24 @@ esac
         self.wait_for(lambda: any("args=--theme Breeze" in event for event in self.events()
                                  if event.startswith("launch-gui ")))
 
+    def test_desktop_repair_finds_cargo_outside_path(self):
+        self.set_pair("0.4.1-release-older", "0.4.1-release-newer")
+        cargo_home = self.home / ".cargo"
+        (cargo_home / "bin").mkdir(parents=True)
+        (self.commands / "cargo").rename(cargo_home / "bin/cargo")
+        self.env.pop("CARGO_HOME", None)
+        # Keep this fixture independent of whether /usr/bin provides Cargo.
+        self.env["PATH"] = str(self.commands)
+        for name in ("bash", "cat", "cp", "date", "dirname", "find", "flock", "grep",
+                     "mkdir", "mktemp", "mv", "nohup", "rm", "sleep", "tail", "timeout"):
+            (self.commands / name).symlink_to(shutil.which(name, path="/usr/bin:/bin"))
+
+        self.run_wrapper()
+        self.wait_for(lambda: "daemon --install" in self.events())
+        self.assertEqual(len(self.builds()), 1)
+        self.wait_for(lambda: any("repair=0" in event for event in self.events()
+                                 if event.startswith("launch-gui ")))
+
     def test_healthy_pair_does_not_build_and_reuses_identity_cache(self):
         self.run_wrapper()
         self.run_wrapper()

@@ -65,6 +65,20 @@ remember_repair_failure() {
 	mv -f -- "$temporary" "$state_dir/launcher-repair-failed"
 }
 
+# A desktop shortcut does not necessarily inherit Fish's Cargo PATH.
+ensure_repair_cargo() {
+	local cargo_home
+	type -P cargo >/dev/null && return 0
+	for cargo_home in "${CARGO_HOME:-}" "$HOME/.cargo"; do
+		if [[ "$cargo_home" == /* && -f "$cargo_home/bin/cargo" && -x "$cargo_home/bin/cargo" ]]; then
+			export PATH="$PATH:$cargo_home/bin"
+			return 0
+		fi
+	done
+	printf '%s\n' 'Cargo is unavailable for release repair. Install Rust or make cargo available on PATH or under CARGO_HOME/bin.' >&2
+	return 1
+}
+
 # The wrapper owns the deployment flock for this entire bounded operation.
 # Preserve live processes on failure; activation happens only after validation.
 repair_release_pair() {
@@ -78,6 +92,7 @@ repair_release_pair() {
 	[[ "$status" == 1 ]] || return 1
 	if ! (
 		cd -- "$repo_dir" || exit 1
+		ensure_repair_cargo || exit 1
 		timeout --kill-after=5s 15m "$repo_dir/scripts/build-release-matrix" --only release-observable
 	) 2>&1 | tail -c 262144 >"$build_log"; then
 		remember_repair_failure
