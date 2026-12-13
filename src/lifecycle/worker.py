@@ -11,6 +11,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import signal
@@ -220,6 +221,17 @@ def foreground(root_pid, pgid):
         return root, applications[0]
     if not applications and root["group"] == pgid and kind(root) in SHELLS and not children(root_pid):
         return root, root
+    if not applications and len(matches) == 1 and kind(root) in SHELLS:
+        # tmux runs a single string command via its configured shell. A
+        # plain absolute shell command can leave an extra shell waiting above
+        # the actual foreground prompt; don't treat arbitrary scripts as wrappers.
+        shell = matches[0]
+        argv = shell["arguments"]
+        if (shell["pid"] == pgid == root["foreground"] and shell["parent"] == root_pid
+                and root["tty"] > 0 and len(argv) == 1 and os.path.isabs(argv[0])
+                and shlex.quote(argv[0]) == argv[0] and root["arguments"][1:] == ["-c", argv[0]]
+                and children(root_pid) == [shell["pid"]] and not children(shell["pid"])):
+            return root, shell
     raise Refused("The active program is unsupported, ambiguous, or has background jobs")
 
 
@@ -366,9 +378,9 @@ def require_requested_process(saved, requested):
         raise Refused("The selected process is no longer this tab or pane's active program; reopen Show Info. No other process will be restarted.")
 
 
-def selected_program_plan(active, requested):
+def selected_program_plan(active, requested, *, preserve_pi_build=False):
     require_requested_process(active, requested)
-    return program_plan(active)
+    return program_plan(active, preserve_pi_build=True) if preserve_pi_build else program_plan(active)
 
 
 def inspect(payload, system):
@@ -406,7 +418,7 @@ def inspect(payload, system):
             plans[identifier] = plan
             activity_warning = None
             if plan["kind"] == "tmux_server":
-                detail = f"{len(plan['sessions'])} sessions, {len(plan['programs'])} panes, {len(plan['bindings'])} terminal tabs. All are interrupted and recreated; terminal windows stay in place. Scrollback, shell-local state and runtime-only tmux options are not preserved."
+                detail = f"{len(plan['sessions'])} sessions, {len(plan['panes'])} panes, {len(plan['bindings'])} terminal tabs. Running applications are interrupted; exited panes stay exited. Terminal windows stay in place. Scrollback, shell-local state and runtime-only tmux options are not preserved."
                 activity_warning = codex_interruption_note(row["program"] for row in plan["programs"].values())
                 if plan.get("remote_clients"):
                     detail += f" {len(plan['remote_clients'])} remote mosh tmux client(s) will be disconnected, not reattached; reconnect manually after the update."
@@ -452,13 +464,20 @@ def inspect(payload, system):
             add("program", f"Update only {requested['application']} in this tmux pane", pane_restart)
             return dict(actions=actions, plans=plans, title=window["title"])
         try:
-            current = pane_restart()
-            name = current["program"]["kind"]
+            current = pane_plan(server, pane, allow_exited=True)
+            name = current.get("program", {}).get("kind")
         except Exception:
             name = "active program"
         if name in SHELLS | {"codex", "pi"}:
-            add("program", f"Update {name} in this tmux pane", pane_restart)
-        if name != "fish" and kind(process(int(run_tmux(server, "display-message", "-p", "-t", pane, "#{pane_pid}").strip()))) == "fish":
+            add("program", f"Update {name} in this tmux pane", lambda: dict(kind="tmux_pane", server=server, **current))
+        if name is not None and name != "fish":
+            try:
+                pane_root = kind(process(int(run_tmux(server, "display-message", "-p", "-t", pane, "#{pane_pid}").strip())))
+            except (OSError, ValueError):
+                pane_root = None
+        else:
+            pane_root = None
+        if pane_root == "fish":
             actions.append(dict(id="fish", label="Update fish in this tmux pane", eligible=False,
                                 message="Fish has a foreground application; restart it from an idle fish prompt instead."))
         add("tmux_server", "Update this tmux server and recreate all its sessions", lambda: server_plan(server, records))
@@ -530,6 +549,7 @@ def execute_locked(plan, system, directory):
     # The daemon creates a private, fsynced plan file before starting this worker.
     leases, committed, interrupted, descriptors = [], False, [], []
     restoration = None
+    viewer_gate, viewer_problem, viewer_commits = None, None, []
     try:
         if plan["kind"] == "terminal_program":
             binding, program = plan["binding"], plan["program"]
@@ -587,9 +607,13 @@ def execute_locked(plan, system, directory):
                 pane: prepare_program_launch(value["program"], descriptors, receipt=restore_receipt(directory, pane))
                 for pane, value in plan["programs"].items()
             }
+            if plan["bindings"]:
+                viewer_gate = Path(directory) / "tmux-viewer-ready"
+                if os.path.lexists(viewer_gate) or os.path.lexists(viewer_gate.with_suffix(".tmp")):
+                    raise Refused("A tmux viewer gate already exists; inspect the previous operation")
             for row in plan["bindings"]:
                 binding = row["binding"]
-                argv = [server["binary"], "-N", "-S", server["socket"], "attach-session", "-t", "=" + row["session_name"]]
+                argv = server_viewer_command(server, row["session_name"], viewer_gate)
                 token = system.prepare(binding, argv, process(binding["child_pid"])["cwd"])
                 leases.append((binding, token))
             restart_event(directory, "tabs_prepared", tabs=[binding_identity(binding) for binding, _ in leases])
@@ -602,12 +626,28 @@ def execute_locked(plan, system, directory):
             if not same_process(server["process"]) or file_identity(server["binary"]) != server["installed"]:
                 raise Refused("The tmux server or installed replacement changed before shutdown")
             require_server_clients(plan)
+            require_safe_viewer_detach(plan)
             current_panes = server_panes(server)
             if sorted(current_panes) != sorted(plan["panes"]):
                 raise Refused("The tmux pane topology changed before shutdown")
+            for pane, saved in plan.get("exited_panes", {}).items():
+                if pane_plan(server, pane, allow_exited=True) != saved:
+                    raise Refused(f"Exited pane {pane} changed before shutdown; refresh the preview")
             for binding, token in leases:
                 if system.tab(binding, token, "GetTabRestartStatus")["phase"] != "prepared":
                     raise Refused("A terminal tab replacement expired before server shutdown")
+            descriptor = os.pidfd_open(server["process"]["pid"])
+            descriptors.append(descriptor)
+            if not same_process(server["process"]) or tmux_socket_identity(server) != server["socket_identity"]:
+                raise Refused("The original tmux process or socket changed just before shutdown")
+            # Arm the native replacement while Fish still waits for tmux.
+            # Once detached, its first prompt may wait for disabled terminal input.
+            for binding, token in leases:
+                viewer_commits.append((binding, token))
+                system.tab(binding, token, "CommitTabRestart")
+            if (not same_process(server["process"]) or tmux_socket_identity(server) != server["socket_identity"]
+                    or file_identity(server["binary"]) != server["installed"]):
+                raise Refused("The original tmux server, socket or installed binary changed while preparing to reconnect tabs")
             restart_event(directory, "stopping_server", pid=server["process"]["pid"])
             committed = True
             shutdown_error = None
@@ -615,30 +655,34 @@ def execute_locked(plan, system, directory):
                 run_tmux(server, "kill-server")
             except Refused as error:
                 shutdown_error = error
-            deadline = time.monotonic() + 5
-            while same_process(server["process"]) and time.monotonic() < deadline:
-                time.sleep(0.05)
-            if same_process(server["process"]):
+            if not wait_for_tmux_exit(descriptor):
                 raise shutdown_error or Refused("The tmux server did not exit; no force-kill was attempted")
             if shutdown_error is not None:
                 # A lost command reply may precede actual process exit. Wait for
                 # the captured identity to exit before deciding whether it failed.
                 restart_event(directory, "shutdown_reply_lost", error=str(shutdown_error))
             restart_event(directory, "server_stopped")
+            wait_for_tmux_socket_release(server)
             gates, pane_map = recreate_server(plan, directory, {pane: command for pane, (_, command) in launches.items()})
-            for binding, token in leases:
-                system.tab(binding, token, "CommitTabRestart")
-            clients = wait_tabs(system, leases)
             replacement = replacement_server(server)
-            attached = {int(row[0]):row[1] for row in rows(run_tmux(replacement, "list-clients", "-F", "#{client_pid}\t#{session_name}"), 2)}
-            if any(attached.get(clients[row["binding"]["tab_uuid"]]) != row["session_name"] for row in plan["bindings"]):
-                raise Refused("A replacement tmux client attached to the wrong session or failed to attach")
-            restart_event(directory, "clients_reattached", clients=clients, pane_map=pane_map)
+            try:
+                if viewer_gate is not None:
+                    release_server_viewers(viewer_gate, replacement)
+                clients = wait_tabs(system, leases)
+                verify_viewer_sessions(replacement, plan["bindings"], clients)
+                restart_event(directory, "clients_reattached", clients=clients, pane_map=pane_map)
+            except Exception as error:
+                viewer_problem = str(error)
+                restart_event(directory, "client_reattach_failed", error=viewer_problem, pane_map=pane_map)
+            # Once the complete replacement topology exists, restore its programs
+            # even if a terminal tab could not be reattached automatically.
             release_server_programs(plan, replacement, gates, directory)
             restart_event(directory, "programs_released")
             restoration = verify_server_programs(plan, replacement, pane_map, directory)
             warnings = sum(pane["status"] == "failed" for pane in restoration["panes"])
-            restart_event(directory, "complete", restored=len(restoration["panes"]) - warnings, warnings=warnings)
+            restored = sum(pane["status"] == "restored" for pane in restoration["panes"])
+            retained = sum(pane["status"] == "retained" for pane in restoration["panes"])
+            restart_event(directory, "complete", restored=restored, retained=retained, warnings=warnings)
         else:
             raise Refused("Unknown application update scope")
         message = "Update completed in the existing terminal window(s). Backup retained."
@@ -650,8 +694,12 @@ def execute_locked(plan, system, directory):
             message = "agy updated and reopened the saved conversation. Sign-in was not verified; check the terminal if prompted. Recovery plan retained."
         if restoration is not None:
             failed = sum(pane["status"] == "failed" for pane in restoration["panes"])
-            restored = len(restoration["panes"]) - failed
-            message = f"Tmux server updated and local terminal tabs reattached. {restored} applications restored; {failed} need attention."
+            tabs = "local terminal tabs reattached" if viewer_problem is None else "some local tabs could not be verified"
+            message = f"Tmux server updated; {tabs}. {restored} applications restored; {failed} panes need attention."
+            if viewer_problem is not None:
+                message += f" {viewer_problem}. Reattach affected tabs manually; do not repeat the server update."
+            if retained:
+                message += f" {retained} exited pane(s) retained without relaunching their commands."
             if failed:
                 message += " Working sessions were left running. Recover only the affected applications; do not repeat the server update."
             if plan.get("remote_clients"):
@@ -681,8 +729,24 @@ def execute_locked(plan, system, directory):
                 restart_event(directory, "failed", **progress, error=str(error))
             except (OSError, Refused):
                 pass
+        if viewer_commits and not committed:
+            detail += "; inspect any terminal tabs that began reattaching"
         return dict(ok=False, message=str(error) + detail)
     finally:
+        if viewer_commits and viewer_gate is not None and not viewer_gate.exists():
+            original = None
+            try:
+                if (same_process(server["process"]) and tmux_socket_identity(server) == server["socket_identity"]
+                        and file_identity(server["binary"]) == server["installed"]
+                        and run_tmux(server, "display-message", "-p", "#{pid}", installed=True).strip() == str(server["process"]["pid"])):
+                    original = server
+            except (OSError, Refused):
+                pass
+            try:
+                release_server_viewers(viewer_gate, original)
+                wait_tabs(system, viewer_commits)
+            except Exception:
+                pass
         if plan["kind"] == "tmux_server" and same_process(plan["server"]["process"]):
             for pane in plan["programs"].values():
                 try:

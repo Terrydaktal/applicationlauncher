@@ -34,7 +34,7 @@ class RestoreResults(unittest.TestCase):
             stack.enter_context(patch.object(worker, "server_restart_scope", return_value=dict(panes=[
                 dict(session="work", window_index="0", pane_index=str(index), application=kind, cwd="/work")
                 for index, kind in enumerate(("pi", "fish"))])))
-            stack.enter_context(patch.object(worker, "run_tmux", return_value="%10\t100\n%11\t101\n"))
+            stack.enter_context(patch.object(worker, "run_tmux", return_value="%10\t100\t0\t\n%11\t101\t0\t\n"))
             stack.enter_context(patch.object(worker, "same_process", return_value=True))
             stack.enter_context(patch.object(worker, "server_listening", return_value=True))
             stack.enter_context(patch.object(worker, "check_program", side_effect=check))

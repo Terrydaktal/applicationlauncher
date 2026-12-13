@@ -81,6 +81,17 @@ def session(binary):
         values = [value for value in system.terminals() if value["owner_pid"] == child.pid and value["child_pid"] > 1]
         return values[0] if len(values) == 1 else None
 
+    def assert_server_clients(tabs):
+        expected = set()
+        for binding, name in tabs:
+            root = worker.process(binding["child_pid"])
+            assert worker.kind(root) == "fish", root
+            _, client = worker.foreground(root["pid"], root["foreground"])
+            assert worker.kind(client) == "tmux", client
+            expected.add(f"{client['pid']}:{name}")
+        actual = command(tmux, "-N", "-S", socket, "list-clients", "-F", "#{client_pid}:#{session_name}").splitlines()
+        assert len(actual) == len(tabs) and set(actual) == expected, (expected, actual)
+
     def window(child):
         values = (command("kdotool", "search", "--all", "--pid", str(child.pid), "--class", "^xfce4-terminal$") if "--wayland" in sys.argv
                   else command("xdotool", "search", "--onlyvisible", "--pid", str(child.pid))).splitlines()
@@ -298,14 +309,15 @@ def session(binary):
         result = run_plan(plan, backup)
         assert result["ok"], result
         assert int(command(tmux, "-N", "-S", socket, "display-message", "-p", "#{pid}")) != old_server
+        reattached = []
         for child, before, identifier, expected, name in zip((first, second), (first_record, second_record),
                 (first_window, second_window), expected_geometry, ("one", "two")):
             after = wait_for(lambda: record(child))
             assert before["child_pid"] != after["child_pid"]
             assert before["window_uuid"] == after["window_uuid"] and before["tab_uuid"] == after["tab_uuid"]
             assert geometry(identifier) == expected, (expected, geometry(identifier))
-            clients = command(tmux, "-N", "-S", socket, "list-clients", "-F", "#{client_pid}:#{session_name}").splitlines()
-            assert f"{after['child_pid']}:{name}" in clients
+            reattached.append((after, name))
+        assert_server_clients(reattached)
         print("PASS native tmux server replacement preserves both windows, exact geometry, tab identity and session bindings", flush=True)
         def pane_codex():
             pane = command(tmux, "-N", "-S", socket, "display-message", "-p", "-t", "one", "#{pane_id}")
@@ -336,16 +348,28 @@ def session(binary):
         with patch.object(worker, "run_tmux", side_effect=crash_replacement_before_startup_acknowledgement):
             result = worker.execute(plan, system, recovery)
         assert len(failed) == 1 and result["ok"], result
-        clients = command(tmux, "-N", "-S", socket, "list-clients", "-F", "#{client_pid}:#{session_name}").splitlines()
+        reattached = []
         for child, before, identifier, expected, name in zip((first, second), (first_record, second_record),
                 (first_window, second_window), expected_geometry, ("one", "two")):
             after = record(child)
+            assert before["child_pid"] != after["child_pid"]
             assert before["tab_uuid"] == after["tab_uuid"] and before["window_uuid"] == after["window_uuid"]
             assert after["input_enabled"] and geometry(identifier) == expected
-            assert f"{after['child_pid']}:{name}" in clients
+            reattached.append((after, name))
+        assert_server_clients(reattached)
         assert wait_for(pane_codex)["arguments"][1:] == ["resume", codex_id, bypass]
         assert worker.same_process(resumed), "Startup recovery touched an unrelated Codex process"
         print("PASS replacement startup exit recovers exact conversations in both original native windows without duplicate clients", flush=True)
+        first_record, second_record = record(first), record(second)
+        plan = wait_for(server_preview)["plans"]["tmux_server"]
+        failed_reattach = root / "tmux-reattach-failure"
+        failed_reattach.mkdir(mode=0o700)
+        with patch.object(worker, "verify_viewer_sessions", side_effect=worker.Refused("fixture reattach failure")):
+            result = worker.execute(plan, system, failed_reattach)
+        assert result["ok"] and "could not be verified" in result["message"], result
+        assert all(pane["status"] == "restored" for pane in result["restoration"]["panes"]), result
+        assert wait_for(pane_codex)["arguments"][1:] == ["resume", codex_id, bypass]
+        print("PASS an unverified tab reattach is reported without leaving pane programs gated", flush=True)
         first_record, second_record = record(first), record(second)
         plan = wait_for(server_preview)["plans"]["tmux_server"]
         failed_backup = root / "tmux-permanent-startup-failure"

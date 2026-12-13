@@ -122,7 +122,7 @@ fn preview(ui: &mut egui::Ui, state: &State) {
     ui.label(format!("tmux-server (pid {})", state.server.pid));
     ui.monospace(&state.server.socket_path);
     ui.add_space(8.0);
-    ui.label("This replaces the server with the latest installed tmux binary. It stops ALL sessions on this server, recreates their windows and panes, and reopens their applications in the same working directories.");
+    ui.label("This replaces the server with the latest installed tmux binary. It stops all sessions on this server, recreates their layouts and reopens running applications in the same directories. Exited panes stay exited.");
     ui.label("Local clients reconnect in the SAME existing terminal windows and tabs. Detached sessions remain detached. Remote mosh tmux clients are disconnected, not reattached automatically. Other tmux servers and terminal windows are not updated.");
     ui.colored_label(egui::Color32::LIGHT_RED, "Running work is interrupted. Scrollback, unsaved shell state and runtime-only tmux options are not preserved. This cannot be undone.");
     ui.small("Nothing is stopped unless every application and local terminal attachment has a verified restart plan and every disconnected remote client has verified mosh ancestry. A private recovery plan is saved before shutdown.");
@@ -169,9 +169,14 @@ fn preview(ui: &mut egui::Ui, state: &State) {
                     for session in &scope.sessions {
                         ui.strong(format!("Session: {session}"));
                         for pane in scope.panes.iter().filter(|pane| &pane.session == session) {
+                            let location = if pane.cwd.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" - {}", pane.cwd)
+                            };
                             ui.label(format!(
-                                "  {}.{}: {} - {}",
-                                pane.window_index, pane.pane_index, pane.application, pane.cwd
+                                "  {}.{}: {}{location}",
+                                pane.window_index, pane.pane_index, pane.application
                             ));
                         }
                     }
@@ -274,16 +279,25 @@ fn status(ui: &mut egui::Ui, state: &State, running: bool) {
             .iter()
             .filter(|pane| matches!(pane.status, ApplicationRestoreStatus::Failed))
             .count();
-        let pending = restoration.panes.len() - restored - failed;
+        let retained = restoration
+            .panes
+            .iter()
+            .filter(|pane| pane.status == ApplicationRestoreStatus::Retained)
+            .count();
+        let pending = restoration.panes.len() - restored - failed - retained;
         ui.strong(format!("Applications: {restored} restored, {failed} need attention, {pending} awaiting verification"));
+        if retained > 0 {
+            ui.label(format!("Exited panes retained: {retained}"));
+        }
         if failed > 0 {
-            ui.colored_label(egui::Color32::YELLOW, "Recover only the applications listed below as needing attention. Do not repeat the server update; working sessions remain running.");
+            ui.colored_label(egui::Color32::YELLOW, "Review only the panes listed below as needing attention. Do not repeat the server update; working sessions remain running.");
         }
         ui.separator();
         let panes = [
             ApplicationRestoreStatus::Failed,
             ApplicationRestoreStatus::Pending,
             ApplicationRestoreStatus::Restored,
+            ApplicationRestoreStatus::Retained,
         ]
         .into_iter()
         .flat_map(|status| {
@@ -296,6 +310,7 @@ fn status(ui: &mut egui::Ui, state: &State, running: bool) {
             let (label, colour) = match pane.status {
                 ApplicationRestoreStatus::Pending => ("Waiting", egui::Color32::GRAY),
                 ApplicationRestoreStatus::Restored => ("Restored", egui::Color32::LIGHT_GREEN),
+                ApplicationRestoreStatus::Retained => ("Retained", egui::Color32::LIGHT_GREEN),
                 ApplicationRestoreStatus::Failed => ("Needs attention", egui::Color32::LIGHT_RED),
             };
             ui.colored_label(
@@ -307,7 +322,9 @@ fn status(ui: &mut egui::Ui, state: &State, running: bool) {
             );
             if !matches!(pane.status, ApplicationRestoreStatus::Restored) {
                 ui.label(&pane.message);
-                ui.monospace(&pane.cwd);
+                if !pane.cwd.is_empty() {
+                    ui.monospace(&pane.cwd);
+                }
             }
         }
     } else if running {

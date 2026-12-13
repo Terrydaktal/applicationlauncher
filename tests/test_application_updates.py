@@ -502,17 +502,16 @@ class PiSessions(unittest.TestCase):
                 worker.stop_program(plan)
         signal.assert_called_once_with(999, worker.signal.SIGTERM)
 
-    def test_server_preview_includes_pi_and_its_exact_session_without_executing_any_action(self):
+    def test_server_preview_refuses_pi_without_a_build_receipt_before_executing_any_action(self):
         server = dict(process=dict(pid=500, start=789), socket="/fixture/tmux.sock", binary="/fixture/tmux")
         replies = {"list-sessions": "$1\tgirls\t1\t\t@1\n",
                    "list-windows": "$1\t@1\t0\tbash\tlayout\t80\t24\t0\n",
                    "list-panes": "@1\t%3\t0\t1\n", "list-clients": "",
                    "display-message": "%3\t100\t0\n", "show-options": "off\n", "show-environment": ""}
         with patch.object(worker, "run_tmux", side_effect=lambda server, command, *args: "window-size* latest\n" if args[:1] == ("-Aw",) else replies[command]) as tmux:
-            plan = worker.server_plan(server, [])
-        self.assertEqual(plan["programs"]["%3"]["program"]["session_id"], self.session_id)
-        self.assertEqual(worker.server_restart_scope(plan)["panes"][0]["application"], "pi")
-        self.assertEqual({call.args[1] for call in tmux.call_args_list}, set(replies))
+            with self.assertRaisesRegex(worker.Refused, "Pi has no startup receipt"):
+                worker.server_plan(server, [])
+        self.assertTrue({call.args[1] for call in tmux.call_args_list} <= set(replies))
 
     def test_exact_pi_preview_resolves_the_conversation_and_refuses_busy_or_missing_session(self):
         server = dict(socket="/fixture/tmux.sock")
@@ -522,6 +521,8 @@ class PiSessions(unittest.TestCase):
                        process=dict(pid=201, start_ticks=42, application="pi"))
         for tmux in (False, True):
             with self.subTest(tmux=tmux), ExitStack() as stack:
+                stack.enter_context(patch.object(worker, "program_plan", side_effect=lambda saved:
+                    dict(worker.pi_plan(saved), pi_build={"running": ["old", "ext"], "latest": ["new", "ext"]})))
                 if tmux:
                     binding.update(child_pid=10, foreground_pgid=10)
                     client = dict(pid=10, executable="/fixture/tmux")
@@ -672,6 +673,39 @@ class TmuxClientGuards(unittest.TestCase):
 
 
 class Guards(unittest.TestCase):
+    def test_shutdown_waits_for_the_original_socket_to_release_but_refuses_a_new_owner(self):
+        server = dict(socket_identity=[1, 80])
+        with patch.object(worker, "server_listening", side_effect=[True, True, False]) as probe, \
+                patch.object(worker, "tmux_socket_identity", return_value=[1, 80]):
+            worker.wait_for_tmux_socket_release(server)
+            self.assertEqual(probe.call_count, 3)
+        with patch.object(worker, "server_listening", return_value=True) as probe, \
+                patch.object(worker, "tmux_socket_identity", return_value=[1, 81]):
+            with self.assertRaisesRegex(worker.Refused, "Another listener took over"):
+                worker.wait_for_tmux_socket_release(server)
+            probe.assert_called_once_with(server)
+
+    def test_foreground_accepts_a_plain_shell_wrapper_but_not_arbitrary_commands_or_jobs(self):
+        root = dict(pid=100, parent=1, tty=123, group=100, foreground=101,
+                    executable="/bin/fish", arguments=["fish", "-c", "/fixture/bin/fish"])
+        shell = dict(pid=101, parent=100, tty=123, group=101, foreground=101,
+                     executable="/bin/fish", arguments=["/fixture/bin/fish"])
+        job = dict(pid=102, tty=123, group=102, executable="/bin/sleep", arguments=["sleep", "60"])
+        processes = {100: root, 101: shell, 102: job}
+        tree = {100: [101]}
+        with patch.object(worker, "process", side_effect=processes.__getitem__), \
+                patch.object(worker, "children", side_effect=lambda pid: tree.get(pid, [])):
+            self.assertEqual(worker.foreground(100, 101), (root, shell))
+            for parent in (100, 101):
+                with self.subTest(background_job_parent=parent):
+                    tree[parent] = tree.get(parent, []) + [102]
+                    with self.assertRaisesRegex(worker.Refused, "background jobs"):
+                        worker.foreground(100, 101)
+                    tree[parent].remove(102)
+            root["arguments"][-1] += "; echo done"
+            with self.assertRaises(worker.Refused):
+                worker.foreground(100, 101)
+
     def test_server_preview_names_the_session_whose_terminal_cannot_be_replaced(self):
         replies = {"list-sessions": "$1\tdiet\t1\t\t@1\n",
                    "list-windows": "$1\t@1\t0\tfish\tlayout\t80\t24\t0\n",
@@ -679,7 +713,17 @@ class Guards(unittest.TestCase):
         with patch.object(worker, "run_tmux", side_effect=lambda server, command, *args: replies[command]), \
                 patch.object(worker, "pane_plan", return_value={}), patch.object(worker, "process", return_value={}), \
                 patch.object(worker, "tab_for_client", side_effect=worker.Refused("Update this xfce4-terminal window first; it lacks the safe tab-replacement API")):
-            with self.assertRaisesRegex(worker.Refused, "Session 'diet' .*123.*window first.*no sessions were stopped"):
+            with self.assertRaisesRegex(worker.Refused, "No sessions were stopped.\nSession 'diet' .*123.*window first"):
+                worker.server_plan({}, [])
+
+    def test_server_preview_reports_all_blocked_panes_in_one_pass(self):
+        replies = {"list-sessions": "$1\twork\t1\t\t@1\n",
+                   "list-windows": "$1\t@1\t0\tfish\tlayout\t80\t24\t0\n",
+                   "list-panes": "@1\t%0\t0\t1\n@1\t%1\t1\t0\n", "list-clients": "",
+                   "show-options": "window-size* latest\n"}
+        with patch.object(worker, "run_tmux", side_effect=lambda server, command, *args: replies[command]), \
+                patch.object(worker, "pane_plan", side_effect=[worker.Refused("first"), worker.Refused("second")]):
+            with self.assertRaisesRegex(worker.Refused, r"Pane %0 \(work\): first\nPane %1 \(work\): second"):
                 worker.server_plan({}, [])
 
     def test_exact_codex_session_is_required_and_conflicting_ids_are_refused(self):
@@ -883,6 +927,44 @@ class PrivateTmux(unittest.TestCase):
         return dict(socket=self.socket, binary=self.binary, process=worker.process(pid),
                     installed=worker.file_identity(self.binary), socket_identity=[metadata.st_dev, metadata.st_ino])
 
+    def test_confirmed_server_upgrade_retains_exited_pane_without_replaying_its_command(self):
+        marker = self.root / "original-command"
+        pane = self.tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "one",
+                         "/bin/sh", "-c", 'while [ ! -e "$1" ]; do sleep 0.02; done; rm "$1"; exit 7', "fixture", str(marker))
+        self.tmux("set-option", "-p", "-t", pane, "remain-on-exit", "failed")
+        detached = self.tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "detached", "/bin/sleep", "120")
+        self.tmux("set-option", "-w", "-t", detached, "remain-on-exit", "on")
+        self.tmux("respawn-pane", "-k", "-t", detached, "/bin/true")
+        marker.touch()
+        deadline = time.monotonic() + 5
+        for original, code in [(pane, 7), (detached, 0)]:
+            while self.tmux("display-message", "-p", "-t", original, "#{pane_dead}:#{pane_dead_status}") != f"1:{code}":
+                self.assertLess(time.monotonic(), deadline, "The original pane did not exit")
+                time.sleep(0.02)
+        self.tmux("select-pane", "-t", pane)
+        server = self.server()
+        with self.client_tab() as tab:
+            client = tab.child.pid
+            preview = dict(window_id="window", windows=[dict(id="window", pid=90, title="", **{"class": "xfce4-terminal"})])
+            original = worker.inspect(preview, tab)
+            action = next(action for action in original["actions"] if action["id"] == "tmux_server")
+            self.assertTrue(action["eligible"], action)
+            with self.assertRaisesRegex(worker.Refused, "already exited"):
+                worker.pane_plan(server, pane)
+            result = worker.execute(original["plans"]["tmux_server"], tab, self.root)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual((tab.prepared, tab.commits), (1, 1))
+            self.assertNotEqual(tab.child.pid, client)
+            self.assertFalse(worker.same_process(server["process"]))
+            reports = result["restoration"]["panes"]
+            self.assertEqual(sorted(row["status"] for row in reports), ["restored", "retained", "retained"], result)
+            self.assertEqual(self.tmux("list-clients", "-F", "#{session_name}"), "one")
+            for session, code, remain in [("one", 7, "failed"), ("detached", 0, "")]:
+                replacement, = (row["pane_id"] for row in reports if row["status"] == "retained" and row["session"] == session)
+                self.assertEqual(self.tmux("display-message", "-p", "-t", replacement, "#{pane_dead}:#{pane_dead_status}"), f"1:{code}")
+                self.assertEqual(self.tmux("show-options", "-p", "-v", "-t", replacement, "remain-on-exit"), remain)
+            self.assertFalse(marker.exists())
+
     @contextmanager
     def client_tab(self, binary=None, read_only=False):
         test = self
@@ -974,8 +1056,11 @@ class PrivateTmux(unittest.TestCase):
                     self.assertEqual(self.server()["socket_identity"], server["socket_identity"])
                     self.assertEqual(self.tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}"), panes)
                     self.assertIsNone(other.child.poll(), "Other clients must not be detached")
-                    self.assertEqual(worker.client_connection(server, tab.child.pid)["read_only"], read_only)
-                    self.assertEqual(worker.process(tab.child.pid)["image"], worker.file_identity(self.binary))
+                    shell = worker.process(tab.child.pid)
+                    self.assertEqual(worker.kind(shell), "fish")
+                    _, client = worker.foreground(shell["pid"], shell["foreground"])
+                    self.assertEqual(worker.client_connection(server, client["pid"])["read_only"], read_only)
+                    self.assertEqual(client["image"], worker.file_identity(self.binary))
                     self.assertEqual((tab.prepared, tab.commits, tab.cancelled), (1, 1, 0))
 
     def test_client_update_refuses_incompatible_installed_binary_before_detaching(self):
@@ -1263,14 +1348,7 @@ class PrivateTmux(unittest.TestCase):
     def test_shutdown_acknowledgement_loss_still_restores_sessions_after_the_old_server_exits(self):
         plan = dict(self.wait_shells(), input={})
         original = worker.run_tmux
-        original_same_process = worker.same_process
         lost = []
-        pending_exit_checks = [2]
-        def delayed_exit(saved):
-            if lost and saved["pid"] == plan["server"]["process"]["pid"] and pending_exit_checks[0]:
-                pending_exit_checks[0] -= 1
-                return True
-            return original_same_process(saved)
         def lost_shutdown_reply(server, *arguments, **options):
             result = original(server, *arguments, **options)
             if (server["socket"] == self.socket and arguments[0] == "kill-server"
@@ -1280,10 +1358,12 @@ class PrivateTmux(unittest.TestCase):
             return result
         with patch.object(worker, "inspect", return_value={"plans": {"tmux_server": plan}}), \
                 patch.object(worker, "run_tmux", side_effect=lost_shutdown_reply), \
-                patch.object(worker, "same_process", side_effect=delayed_exit):
+                patch.object(worker.os, "pidfd_open", wraps=os.pidfd_open) as open_pid, \
+                patch.object(worker, "wait_for_tmux_exit", wraps=worker.wait_for_tmux_exit) as wait:
             result = worker.execute(plan, object(), self.root)
         self.assertEqual(len(lost), 1)
-        self.assertEqual(pending_exit_checks[0], 0, "Shutdown must tolerate a live identity briefly after acknowledgement loss")
+        open_pid.assert_called_once_with(plan["server"]["process"]["pid"])
+        wait.assert_called_once()
         self.assertTrue(result["ok"], result)
         self.assertEqual(self.tmux("list-sessions", "-F", "#{session_name}:#{session_attached}"), "one:0")
         self.assertNotEqual(int(self.tmux("display-message", "-p", "#{pid}")), plan["server"]["process"]["pid"])

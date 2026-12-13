@@ -717,11 +717,14 @@ Confirming it interrupts **all sessions on that server**, not on any other
 server. The daemon verifies local tab handoffs, supported pane recipes and
 replacement startup before stopping the original server. Unsupported
 layouts, ambiguous clients or unverified applications can block the preview
-or final preflight. Update any older terminal that cannot hold its local tab,
-then request a new preview.
+or final preflight. The preview lists blocked panes by session name and tmux
+pane ID. Update any older terminal that cannot hold its local tab, then request
+a new preview.
 
 The new server recreates the supported windows and pane layouts and local
-clients reattach in the same tabs. Verified remote Mosh clients disconnect
+clients reattach in the same tabs. Panes that tmux kept after their process
+exited are recreated as exited panes without rerunning the old command.
+Verified remote Mosh clients disconnect
 and must reconnect manually; the updater does not kill Mosh itself.
 Scrollback, shell-local state and runtime-only tmux options are not saved.
 The old server's colour preferences, including unset values, are carried

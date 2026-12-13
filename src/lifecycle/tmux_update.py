@@ -54,6 +54,34 @@ def server_listening(server):
     return True
 
 
+def tmux_socket_identity(server):
+    try:
+        metadata = os.stat(server["socket"], follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.getuid():
+        raise Refused("The tmux socket path no longer identifies a same-user socket")
+    return [metadata.st_dev, metadata.st_ino]
+
+
+def wait_for_tmux_exit(descriptor):
+    # /proc/PID/exe can disappear before exit has closed the listening descriptor.
+    poll = select.poll()
+    poll.register(descriptor, select.POLLIN)
+    return any(events & select.POLLIN for _, events in poll.poll(5000))
+
+
+def wait_for_tmux_socket_release(server):
+    deadline = time.monotonic() + 2
+    while server_listening(server):
+        identity = tmux_socket_identity(server)
+        if identity is not None and identity != server["socket_identity"]:
+            raise Refused("Another listener took over the tmux socket; it was not modified")
+        if time.monotonic() >= deadline:
+            raise Refused("The original tmux socket is still accepting connections after server exit")
+        time.sleep(0.02)
+
+
 def replacement_server(server):
     before = os.stat(server["socket"], follow_symlinks=False)
     if not stat.S_ISSOCK(before.st_mode) or before.st_uid != os.getuid():
@@ -232,7 +260,7 @@ def require_client_plan(plan):
 def client_tab_command(plan, descriptors, directory):
     root, arguments = plan["root"], plan["program"]["argv"]
     if root["pid"] == plan["program"]["process"]["pid"]:
-        return arguments
+        return fish_command(arguments[0], arguments, latest_binary("fish"))
     descriptor = os.open(f"/proc/{root['pid']}/exe", os.O_RDONLY | os.O_CLOEXEC)
     descriptors.append(descriptor)
     shell = f"/proc/{os.getpid()}/fd/{descriptor}"
@@ -276,14 +304,98 @@ def verify_client(plan, root_pid):
     raise Refused("The updated tmux client did not reattach to the exact original session; use the retained recovery plan")
 
 
-def pane_plan(server, pane_id, requested=None):
+SERVER_VIEWER_START = """
+import os, pathlib, shlex, sys, time
+gate, binary, listener, session = sys.argv[1:]
+deadline = time.monotonic() + 120
+while time.monotonic() < deadline:
+    try:
+        owner = pathlib.Path(gate).read_text().strip()
+    except FileNotFoundError:
+        time.sleep(0.05)
+        continue
+    if owner.isascii() and owner.isdecimal() and 1 < int(owner) < 2**31:
+        attach = shlex.join(["attach-session", "-t", "=" + session])
+        os.execv(binary, [binary, "-N", "-S", listener, "if-shell", "-F", "-t", "=" + session,
+                          "#{==:#{pid}," + owner + "}", attach,
+                          "display-message -p 'The tmux replacement server changed; not attached'"])
+    break
+print("tmux did not reattach; check the updater's recovery report", file=sys.stderr)
+"""
+
+
+def server_viewer_command(server, session, gate):
+    python = "/usr/bin/python3"
+    argv = [python, "-I", "-c", SERVER_VIEWER_START, str(gate), server["binary"], server["socket"], session]
+    return fish_command(python, argv, latest_binary("fish"))
+
+
+def release_server_viewers(gate, server=None):
+    pending = gate.with_suffix(".tmp")
+    with os.fdopen(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as output:
+        output.write(str(server["process"]["pid"] if server else 0))
+    os.replace(pending, gate)
+
+
+def require_safe_viewer_detach(plan):
+    sessions = sorted({row["session"] for row in plan["bindings"]})
+    if not sessions:
+        return
+    options = ["show-options", "-sv", "exit-unattached"]
+    for session in sessions:
+        tmux_ids(session, "$")
+        options.extend([";", "show-options", "-Av", "-t", session, "destroy-unattached"])
+    values = run_tmux(plan["server"], *options).splitlines()
+    if len(values) != 1 + len(sessions) or any(value not in {"off", "0"} for value in values):
+        raise Refused("tmux exit-unattached and local sessions' destroy-unattached must be off before replacing the server")
+
+
+def verify_viewer_sessions(server, bindings, roots):
+    # The tab PID belongs to Fish; the attached foreground child belongs to tmux.
+    pending = list(bindings)
+    deadline = time.monotonic() + 10
+    while pending and time.monotonic() < deadline:
+        attached = dict(rows(run_tmux(server, "list-clients", "-F", "#{client_pid}\t#{session_name}"), 2))
+        for row in pending.copy():
+            root = process(roots[row["binding"]["tab_uuid"]])
+            try:
+                _, child = foreground(root["pid"], root["foreground"])
+            except (OSError, Refused):
+                continue
+            session = attached.get(str(child["pid"]))
+            if session is not None:
+                if session != row["session_name"] or child["image"] != server["installed"]:
+                    raise Refused("A replacement tmux client has the wrong build or session")
+                pending.remove(row)
+        if pending:
+            time.sleep(0.05)
+    if pending:
+        raise Refused("A replacement tmux client failed to attach")
+
+
+def pane_plan(server, pane_id, requested=None, *, allow_exited=False, preserve_pi_build=False):
     values = rows(run_tmux(server, "display-message", "-p", "-t", pane_id,
                           "#{pane_id}\t#{pane_pid}\t#{pane_dead}"), 3)
-    if len(values) != 1 or values[0][0] != pane_id or values[0][2] != "0":
-        raise Refused("The tmux pane is missing or no longer running")
+    if len(values) != 1 or values[0][0] != pane_id or values[0][2] not in {"0", "1"}:
+        raise Refused("The tmux pane is missing or its state is unknown")
+    if values[0][2] == "1":
+        if not allow_exited:
+            raise Refused("The tmux pane has already exited; there is no running program to update")
+        state = rows(run_tmux(server, "display-message", "-p", "-t", pane_id,
+                             "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}"), 5)
+        if len(state) != 1 or state[0][:3] != values[0]:
+            raise Refused("The exited pane changed during inspection")
+        _, pid, _, status, signum = state[0]
+        remain = run_tmux(server, "show-options", "-p", "-v", "-t", pane_id, "remain-on-exit").strip()
+        code = 1
+        if status.isascii() and status.isdecimal() and len(status) <= 3 and int(status) <= 255:
+            code = int(status)
+        elif signum.isascii() and signum.isdecimal() and len(signum) <= 3 and 0 < int(signum) < 128:
+            code = 128 + int(signum)
+        return dict(exited=dict(pid=pid, status=status, signal=signum, code=code), remain_on_exit=remain)
     root = process(int(values[0][1]))
     _, active = foreground(root["pid"], root["foreground"])
-    program = selected_program_plan(active, requested)
+    program = selected_program_plan(active, requested, preserve_pi_build=preserve_pi_build)
     require_dedicated_tree(root, active, program)
     remain = run_tmux(server, "show-options", "-p", "-v", "-t", pane_id, "remain-on-exit").strip()
     return dict(pane_id=pane_id, root=root, program=program, remain_on_exit=remain)
@@ -363,13 +475,15 @@ def server_plan(server, records):
     if len(panes) > 128:
         raise Refused("More than 128 tmux panes exceed the bounded server-replacement limit")
     clients = rows(run_tmux(server, "list-clients", "-F", "#{client_pid}\t#{session_id}\t#{session_name}"), 3)
-    unique_panes = {}
-    for _, pane, _, _ in panes:
-        if pane not in unique_panes:
-            try:
-                unique_panes[pane] = pane_plan(server, pane)
-            except Refused as error:
-                raise Refused(f"Pane {pane}: {error}; no sessions were stopped") from error
+    programs, exited_panes, blockers = {}, {}, []
+    session_names = {row[0]: row[1] for row in sessions}
+    window_sessions = {row[1]: row[0] for row in windows}
+    for window, pane, _, _ in panes:
+        try:
+            saved = pane_plan(server, pane, allow_exited=True, preserve_pi_build=True)
+            (exited_panes if "exited" in saved else programs)[pane] = saved
+        except (OSError, ValueError, Refused) as error:
+            blockers.append(f"Pane {pane} ({session_names[window_sessions[window]]}): {error}")
     bindings, remote_clients = [], []
     for pid, session, name in clients:
         client = process(int(pid))
@@ -380,8 +494,11 @@ def server_plan(server, records):
             if remote is not None:
                 remote_clients.append(dict(remote, client=client, session=session, session_name=name))
                 continue
-            raise Refused(f"Session {name!r} (tmux client PID {pid}): {error}; no sessions were stopped") from error
+            blockers.append(f"Session {name!r} (tmux client PID {pid}): {error}")
+            continue
         bindings.append(dict(binding=binding, client=client, session=session, session_name=name))
+    if blockers:
+        raise Refused("No sessions were stopped.\n" + "\n".join(blockers))
     if len({row["binding"]["tab_uuid"] for row in bindings}) != len(bindings):
         raise Refused("Multiple tmux clients share one terminal tab; server replacement refused")
     colours = {}
@@ -390,8 +507,10 @@ def server_plan(server, records):
         if separator and name in COLOUR_ENVIRONMENT:
             colours[name] = value
     server = dict(server, colour_environment=colours)
-    return dict(kind="tmux_server", server=server, sessions=sessions, windows=windows, panes=panes,
-                programs=unique_panes, bindings=bindings, remote_clients=remote_clients, sizing=sizing)
+    plan = dict(kind="tmux_server", server=server, sessions=sessions, windows=windows, panes=panes,
+                programs=programs, exited_panes=exited_panes, bindings=bindings, remote_clients=remote_clients, sizing=sizing)
+    require_safe_viewer_detach(plan)
+    return plan
 
 
 def server_restart_scope(plan):
@@ -400,9 +519,15 @@ def server_restart_scope(plan):
     windows = {row[1]: row for row in plan["windows"]}
     panes = []
     for window, pane, index, _ in plan["panes"]:
-        program = plan["programs"][pane]["program"]
+        if pane in plan.get("exited_panes", {}):
+            exited = plan["exited_panes"][pane]["exited"]
+            reason = f"signal {exited['signal']}" if exited["signal"] else f"status {exited['status'] or 'unknown'}"
+            application, cwd = f"Exited pane ({reason}); no program will start", ""
+        else:
+            program = plan["programs"][pane]["program"]
+            application, cwd = program["kind"], program["cwd"]
         panes.append(dict(session=sessions[windows[window][0]], window_index=windows[window][2],
-                          pane_index=index, application=program["kind"], cwd=program["cwd"]))
+                          pane_index=index, application=application, cwd=cwd))
     return dict(identity=dict(pid=server["process"]["pid"], start_ticks=server["process"]["start"],
                               socket_path=server["socket"]), executable=server["binary"],
                 sessions=list(sessions.values()), windows=len(windows),
@@ -432,12 +557,23 @@ def restore_receipt(directory, old_pane):
 def verify_server_programs(plan, replacement, pane_map, directory):
     scope = server_restart_scope(plan)
     progress = dict(server_replaced=True, clients_reattached=len(plan["bindings"]), finished=False, panes=[])
+    exited = plan.get("exited_panes", {})
+    actual = {pane: (pid, dead, status) for pane, pid, dead, status in rows(run_tmux(
+        replacement, "list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_dead_status}"), 4)}
     for old_row, pane in zip(plan["panes"], scope["panes"]):
-        progress["panes"].append(dict(pane, pane_id=pane_map[old_row[1]], status="pending", message="Waiting for application startup"))
+        old_pane = old_row[1]
+        new_pane = pane_map[old_pane]
+        status, message = "pending", "Waiting for application startup"
+        if old_pane in exited:
+            if actual.get(new_pane, (None, None, None))[1:] == ("1", str(exited[old_pane]["exited"]["code"])):
+                status, message = "retained", "Recreated as an exited pane; no application was launched"
+            else:
+                status, message = "failed", "The exited pane could not be verified after reattachment"
+        progress["panes"].append(dict(pane, pane_id=new_pane, status=status, message=message))
     records = {row[1]: record for row, record in zip(plan["panes"], progress["panes"])}
-    roots = dict(rows(run_tmux(replacement, "list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}"), 2))
+    roots = {pane: row[0] for pane, row in actual.items()}
     started = time.monotonic()
-    pending = dict(pane_map)
+    pending = {old: pane_map[old] for old in plan["programs"]}
     atomic_record(Path(directory) / "restore-status.json", progress)
     while pending:
         if not same_process(replacement["process"]):
@@ -489,6 +625,7 @@ def verify_server_programs(plan, replacement, pane_map, directory):
 
 def recreate_server(plan, directory, commands=None):
     server = plan["server"]
+    exited = plan.get("exited_panes", {})
     replacement = None
     session_map, window_map, pane_map, gates = {}, {}, {}, []
     def creation(*arguments):
@@ -502,8 +639,10 @@ def recreate_server(plan, directory, commands=None):
         if arguments[0] != "new-session":
             raise Refused("A replacement must start with the first captured session")
         for attempt in range(1, 4):
-            if file_identity(server["binary"]) != server["installed"] or server_listening(server):
-                raise Refused("The installed tmux binary changed or a server already owns this socket")
+            if file_identity(server["binary"]) != server["installed"]:
+                raise Refused("The selected tmux binary changed before startup")
+            if server_listening(server):
+                raise Refused("Another listener already owns this socket; it was not modified")
             restart_event(directory, "starting_server", attempt=attempt, session=arguments[arguments.index("-s") + 1])
             try:
                 result = run_tmux(server, *arguments, create=True).strip()
@@ -519,6 +658,9 @@ def recreate_server(plan, directory, commands=None):
                           start=replacement["process"]["start"], socket_identity=replacement["socket_identity"])
             return result
     def gated(pane):
+        if pane in exited:
+            # Keep layout construction independent of an exited pane's original command.
+            return ["-c", "/", "/bin/sleep", "120"]
         program = plan["programs"][pane]["program"]
         gate = Path(directory) / ("gate-" + pane.removeprefix("%"))
         if gate.exists() or gate.is_symlink():
@@ -554,12 +696,24 @@ def recreate_server(plan, directory, commands=None):
         for source, (_, panes) in replay_windows(creation, session, placeholder, windows, window_map).items():
             for (_, old_pane, _, _), pane in zip(members_by_window[source], panes, strict=True):
                 pane_map[old_pane] = pane
-                previous_remain = plan["programs"][old_pane].get("remain_on_exit", "")
+                previous_remain = plan["programs"].get(old_pane, {}).get("remain_on_exit", "")
                 if previous_remain:
                     creation("set-option", "-p", "-t", pane, "remain-on-exit", previous_remain)
         active_index = next(row[2] for row in session_windows if row[1] == active_window)
         creation("select-window", "-t", f"{session}:{active_index}", ";", "kill-window", "-t", placeholder)
         restart_event(directory, "session_gated", session=name, pane_map=pane_map, gates=[str(path) for path in gates])
+    for old_pane, saved in exited.items():
+        pane = pane_map[old_pane]
+        code = str(saved["exited"]["code"])
+        creation("set-option", "-p", "-t", pane, "remain-on-exit", "on", ";",
+                 "respawn-pane", "-k", "-t", pane, "/bin/sh", "-c", 'exit "$1"', "exited-pane", code)
+        deadline = time.monotonic() + 2
+        while creation("display-message", "-p", "-t", pane, "#{pane_dead}:#{pane_dead_status}") != "1:" + code:
+            if time.monotonic() >= deadline:
+                raise Refused(f"Could not recreate exited pane {old_pane} without launching its application")
+            time.sleep(0.02)
+        remain = saved["remain_on_exit"]
+        creation("set-option", "-p", "-t", pane, *(["remain-on-exit", remain] if remain else ["-u", "remain-on-exit"]))
     return gates, pane_map
 
 
@@ -570,7 +724,7 @@ def release_server_programs(plan, replacement, gates, directory):
         if session in attached:
             viewers.setdefault(window, set()).add(session)
     needs_palette = {pane: viewers.get(window, set()) for window, pane, *_ in plan["panes"]
-                     if plan["programs"][pane]["program"]["kind"] in {"codex", "agy", "pi"}}
+                     if plan["programs"].get(pane, {}).get("program", {}).get("kind") in {"codex", "agy", "pi"}}
     pending = {}
     for gate in gates:
         pane = "%" + gate.name.removeprefix("gate-")
@@ -617,7 +771,8 @@ def preflight_server(plan, directory):
             checked = replacement_server(probe["server"])
             sessions = run_tmux(checked, "list-sessions", "-F", "#{session_name}").splitlines()
             if (sorted(sessions) != sorted(row[1] for row in plan["sessions"])
-                    or len(pane_map) != len(plan["programs"]) or any(gate.exists() for gate in gates)):
+                    or len(pane_map) != len(plan["programs"]) + len(plan.get("exited_panes", {}))
+                    or any(gate.exists() for gate in gates)):
                 raise Refused("The replacement tmux startup check did not preserve all gated sessions and panes")
         except Exception as error:
             restart_event(directory, "startup_check_failed", error=str(error))

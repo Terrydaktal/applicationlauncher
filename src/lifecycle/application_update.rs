@@ -61,11 +61,11 @@ impl ProgramUpdateIdentity {
             || self.start_ticks == 0
             || !matches!(
                 self.application.as_str(),
-                "fish" | "codex" | "pi" | "agy" | "tmux"
+                "fish" | "codex" | "pi" | "agy" | "tmux" | "opsec-pi"
             )
         {
             return Err(
-                "Select an exact running Fish, Codex, Pi, agy or tmux client process".into(),
+                "Select an exact supported application process".into(),
             );
         }
         Ok(())
@@ -114,6 +114,7 @@ pub enum ApplicationRestoreStatus {
     #[default]
     Pending,
     Restored,
+    Retained,
     Failed,
 }
 
@@ -665,7 +666,7 @@ mod tests {
 
     #[test]
     fn program_identities_require_exact_supported_processes_and_scope_survives_serialization() {
-        for application in ["fish", "codex", "pi", "agy", "tmux"] {
+        for application in ["fish", "codex", "pi", "agy", "tmux", "opsec-pi"] {
             let process = ProgramUpdateIdentity {
                 pid: 123,
                 start_ticks: 456,
