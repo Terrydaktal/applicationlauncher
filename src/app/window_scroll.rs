@@ -1,5 +1,7 @@
 use super::egui;
 
+mod frame_clock;
+
 // Match the terminal's wheel ramp. Sample it at paint time, not at a fixed tick rate.
 const DURATION: f64 = 0.155;
 
@@ -35,6 +37,7 @@ struct PaintedList {
 pub(super) struct WindowScroll {
     list: Option<PaintedList>,
     motion: Option<Motion>,
+    clock: frame_clock::FrameClock,
 }
 
 impl WindowScroll {
@@ -153,12 +156,26 @@ impl WindowScroll {
             self.motion = None;
             target
         } else {
-            ctx.request_repaint();
             motion.sample(now).0
         };
         list.vertical_scroll_offset(offset)
     }
 
+    pub(super) fn schedule(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.motion.is_none() || self.list.is_none() {
+            self.clock.cancel();
+        } else if self.clock.request(ctx, frame) {
+            // A hidden surface or a skipped present may not get a frame callback.
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.motion = None;
+        self.clock.cancel();
+    }
 }
 
 #[cfg(test)]
@@ -217,6 +234,7 @@ mod tests {
                         }
                     });
                 });
+                self.scroll.schedule(ctx, &eframe::Frame::_new_kittest());
             });
             painted
         }
@@ -231,6 +249,18 @@ mod tests {
             panels.frame(0.25, vec![], false);
             panels
         }
+    }
+
+    #[test]
+    fn missing_native_handle_keeps_repainting_only_until_settled() {
+        let mut panels = Panels::ready();
+        panels.frame(1.0, vec![wheel(MouseWheelUnit::Line, -1.0)], false);
+        panels.frame(1.05, vec![], false);
+        assert!(panels.ctx.has_requested_repaint());
+        for time in [1.20, 1.25, 1.35, 1.45] {
+            assert_eq!(panels.frame(time, vec![], false)[0], 100.0);
+        }
+        assert!(!panels.ctx.has_requested_repaint());
     }
 
     #[test]

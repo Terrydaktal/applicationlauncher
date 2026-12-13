@@ -203,6 +203,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "wayland-sys",
  "wgpu",
  "zbus",
 ]

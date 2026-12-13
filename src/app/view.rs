@@ -161,10 +161,12 @@ impl eframe::App for App {
         }
 
         self.render_panel(ctx, modal_open);
+        self.window_scroll.schedule(ctx, frame);
         self.render_recovery_prompt(ctx);
     }
 
     fn on_exit(&mut self) {
+        self.window_scroll.cancel();
         if let Some(settings) = self.pending_settings_save.take() {
             save_launcher_settings(settings);
         }
