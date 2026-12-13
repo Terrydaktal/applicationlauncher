@@ -27,6 +27,7 @@ mod python;
 mod refresh_tests;
 #[cfg(test)]
 mod retained_script_tests;
+mod system_libraries;
 mod tmux;
 
 const MAX_INFO_POPUPS: usize = 32;
@@ -919,6 +920,19 @@ impl App {
                         .map(|snapshot| snapshot.nodes.as_ref())
                         .unwrap_or_default(),
                 ));
+                if owner
+                    && matches!(
+                        window_info.class.to_ascii_lowercase().as_str(),
+                        "xfce4-terminal" | "org.xfce.terminal"
+                    )
+                {
+                    metadata_sections.push(system_libraries::section(
+                        ctx,
+                        viewport_id,
+                        id,
+                        node.identity,
+                    ));
+                }
             }
             sections.push(InfoProcessSection {
                 id,
