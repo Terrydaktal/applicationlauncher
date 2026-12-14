@@ -7,6 +7,7 @@ mod input;
 mod maintenance_ui_tests;
 mod panel_scroll;
 mod popups;
+mod raster_icons;
 mod settings;
 pub(crate) mod terminal_maintenance;
 #[cfg(test)]
@@ -759,6 +760,7 @@ impl App {
     ) -> Self {
         // Install loaders to enable SVG and PNG image support
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        raster_icons::install(&cc.egui_ctx);
 
         setup_system_fonts(&cc.egui_ctx);
 
