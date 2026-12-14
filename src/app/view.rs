@@ -125,8 +125,12 @@ impl eframe::App for App {
         if !self.info_only_host.enabled && input.viewport_id == egui::ViewportId::ROOT {
             self.window_size
                 .observe(input, ctx.zoom_factor(), Instant::now());
-            self.window_scroll
-                .input(ctx, input, self.win_scroll_sensitivity);
+            self.panel_scroll.input(
+                ctx,
+                input,
+                self.win_scroll_sensitivity,
+                self.app_scroll_sensitivity,
+            );
         }
         let ignored = self.ime_input_filter.filter(input);
         if ignored != 0 {
@@ -161,12 +165,12 @@ impl eframe::App for App {
         }
 
         self.render_panel(ctx, modal_open);
-        self.window_scroll.schedule(ctx, frame);
+        self.panel_scroll.schedule(ctx, frame);
         self.render_recovery_prompt(ctx);
     }
 
     fn on_exit(&mut self) {
-        self.window_scroll.cancel();
+        self.panel_scroll.cancel();
         if let Some(settings) = self.pending_settings_save.take() {
             save_launcher_settings(settings);
         }

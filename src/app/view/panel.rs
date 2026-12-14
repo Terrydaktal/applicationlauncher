@@ -1,7 +1,9 @@
 use super::*;
+use crate::app::panel_scroll::ScrollPane;
 
 impl App {
     pub(super) fn render_panel(&mut self, ctx: &egui::Context, modal_open: bool) {
+        self.panel_scroll.begin_paint();
         // Main transparent window frame
         let panel_frame = egui::Frame {
             fill: egui::Color32::TRANSPARENT,
@@ -514,6 +516,7 @@ impl App {
 
                     let mut pending_pin_move = None;
                     let mut pending_window_update = None;
+                    let interrupt_scroll = search_query_changed || modal_open;
                     if render_side_panel {
                         let previous_spacing = ui.spacing().item_spacing;
                         ui.spacing_mut().item_spacing.x = 0.0;
@@ -551,12 +554,10 @@ impl App {
                             });
                         });
                     } else if self.icon_only && self.mode == LauncherMode::Apps {
-                        let sensitivity = self.app_scroll_sensitivity;
-                        egui::ScrollArea::vertical()
-                            .wheel_scroll_multiplier(egui::vec2(1.0, sensitivity))
-                            .id_salt("apps_main_icon_grid_scroll")
-                            .auto_shrink([false, true])
-                            .max_height(list_height)
+                        let pane = ScrollPane::MainAppGrid;
+                        let output = self.panel_scroll
+                            .area(ctx, pane, list_height, self.app_scroll_sensitivity,
+                                interrupt_scroll || scroll_to_selected)
                             .show_viewport(ui, |ui, viewport| {
                                     helpers::application_scroll_content(ui, viewport);
 	                                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
@@ -575,24 +576,15 @@ let app = &filtered_apps[index].0;
 	                                });
 	                                self.rendered_app_grid_columns = rendered_columns.max(1);
 	                            });
+                        self.panel_scroll.record(pane, ui, &output);
                     } else {
                         let mut rendered_window_row_centers = Vec::new();
-                        let sensitivity = match self.mode {
-                            LauncherMode::Apps => self.app_scroll_sensitivity,
-                            LauncherMode::Windows => self.win_scroll_sensitivity,
+                        let (pane, sensitivity) = match self.mode {
+                            LauncherMode::Apps => (ScrollPane::MainAppList, self.app_scroll_sensitivity),
+                            LauncherMode::Windows => (ScrollPane::Windows, self.win_scroll_sensitivity),
                         };
-                        let mut list = egui::ScrollArea::vertical()
-                            .wheel_scroll_multiplier(egui::vec2(1.0, sensitivity))
-                            .auto_shrink([false, true])
-                            .id_salt(match self.mode {
-                                LauncherMode::Apps => "apps_main_list_scroll",
-                                LauncherMode::Windows => "windows_main_list_scroll",
-                            })
-                            .max_height(list_height);
-                        if self.mode == LauncherMode::Windows {
-                            let interrupt = scroll_to_selected || search_query_changed || modal_open;
-                            list = self.window_scroll.animate(ctx, list, interrupt);
-                        }
+                        let list = self.panel_scroll.area(ctx, pane, list_height, sensitivity,
+                            interrupt_scroll || scroll_to_selected);
                         let output = list.show_viewport(ui, |ui, viewport| {
                                     if self.mode == LauncherMode::Apps {
                                         helpers::application_scroll_content(ui, viewport);
@@ -623,8 +615,8 @@ return;
 			                                }
                                     ui.spacing_mut().item_spacing = previous_item_spacing;
 			                            });
+                        self.panel_scroll.record(pane, ui, &output);
                         if self.mode == LauncherMode::Windows {
-                            self.window_scroll.record(ui, &output);
                             self.rendered_window_row_centers = rendered_window_row_centers;
                         } else {
                             self.rendered_window_row_centers.clear();
@@ -645,12 +637,10 @@ return;
 	                                ),
 	                            );
                                     ui.vertical(|ui| {
-                                        let sensitivity = self.app_scroll_sensitivity;
-                                        egui::ScrollArea::vertical()
-                                            .wheel_scroll_multiplier(egui::vec2(1.0, sensitivity))
-                                            .id_salt("apps_side_panel_scroll")
-                                            .auto_shrink([false, true])
-                                            .max_height(list_height)
+                                        let pane = ScrollPane::SideApps;
+                                        let output = self.panel_scroll
+                                            .area(ctx, pane, list_height, self.app_scroll_sensitivity,
+                                                interrupt_scroll || scroll_to_side_selected)
                                             .show_viewport(ui, |ui, viewport| {
                                                     if !filtered_apps.is_empty() {
                                                         helpers::application_scroll_content(ui, viewport);
@@ -695,6 +685,7 @@ let app = &filtered_apps[index].0;
                                                     }
                                                 }
                                             });
+                                        self.panel_scroll.record(pane, ui, &output);
 	                            });
 	                        });
 	                        ui.spacing_mut().item_spacing = previous_spacing;

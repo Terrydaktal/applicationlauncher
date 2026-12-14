@@ -36,7 +36,7 @@ impl FrameClock {
         self.pending = None;
     }
 
-    pub(super) fn request(&mut self, ctx: &egui::Context, window: &eframe::Frame) -> bool {
+    pub(super) fn request(&mut self, ctx: &egui::Context, window: &impl HasWindowHandle) -> bool {
         if self
             .pending
             .as_ref()
